@@ -25,13 +25,19 @@ def spec_kv_bytes_per_token(spec, config) -> int:
 
     ``index_ratio`` > 1 (QSA) stores one index key per token group, not per token; that slab's
     ring and scratch rows are fixed-size and priced in QSAKVCache.kv_cost instead."""
-    per_token = (
-        (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
-        * spec.head_dim
-        * div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
-        * config.dtype.itemsize
-        * spec.num_layers
-    )
+    local_heads = div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
+    if spec.kv_row_bytes:
+        if not spec.mla:
+            raise ValueError("kv_row_bytes is only valid for single-slab MLA groups")
+        per_token = spec.kv_row_bytes * local_heads * spec.num_layers
+    else:
+        per_token = (
+            (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
+            * spec.head_dim
+            * local_heads
+            * config.dtype.itemsize
+            * spec.num_layers
+        )
     return per_token + spec.index_head_dim * spec.num_index_layers * 2 // spec.index_ratio
 
 

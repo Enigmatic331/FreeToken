@@ -59,12 +59,14 @@ def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int]) ->
         object.__setattr__(config, "cuda_graph_bs", [bs for bs in config.cuda_graph_bs if bs <= limit])
 
 
-def _require_offload_cache_size(cache_size: int, num_experts: int) -> None:
+def _require_offload_cache_size(cache_size: int, num_experts: int, decode_target: str = "gpu") -> None:
     """The offload MoE cache needs at least one slot per expert per layer. A too-small size
     (e.g. a bare offload run with moe_cache_size unset and auto disabled) must fail loudly."""
-    if cache_size < num_experts:
+    minimum = 1 if decode_target == "hybrid" else num_experts
+    if cache_size < minimum:
         raise ValueError(
-            f"moe_cache_size={cache_size} is too small: need at least num_experts={num_experts} "
+            f"moe_cache_size={cache_size} is too small: need at least {minimum} "
+            f"slot{'s' if minimum != 1 else ''} for decode_target={decode_target!r} "
             f"slots. Pass --moe-cache-size/--moe-cache-rate, or use --moe-cache-auto "
             f"(the default for offload/hybrid backends when no cache-sizing flag is given; "
             f"--moe-strategy cpu always sizes its own fixed two-layer buffer and ignores "
@@ -373,7 +375,52 @@ class Engine:
         from freetoken.gpu_select import bind_assigned_gpu
 
         self.device = bind_assigned_gpu(config.tp_info.rank)
+        self._diagnostic_rank = config.tp_info.rank
+        self._moe_stats_log_interval = int(
+            os.environ.get("FREETOKEN_MOE_STATS_LOG_INTERVAL", "0")
+        )
+        if self._moe_stats_log_interval < 0:
+            raise ValueError("FREETOKEN_MOE_STATS_LOG_INTERVAL must be non-negative")
+        self._moe_stats_decode_steps = 0
+        self._moe_diag = None
+        # FREETOKEN_MOE_RESET_PER_REQUEST=1: start every request from an empty expert cache, so
+        # under hybrid decode (CPU and GPU expert numerics differ) identical requests replay
+        # identical hit/miss sequences and therefore identical tokens.
+        self._moe_reset_per_request = os.environ.get("FREETOKEN_MOE_RESET_PER_REQUEST", "0") == "1"
+        self._moe_last_reset_uid: int | None = None
+        # FREETOKEN_DECODE_PACE_TOK_S caps a leaky-bucket average of decode tokens/s (time constant
+        # FREETOKEN_DECODE_PACE_TAU_S): bursts run at full speed, sustained decode is held at the rate
+        # the host DRAM can sustain without thermal throttling (which would halve the CPU expert path).
+        pace_rate = float(os.environ.get("FREETOKEN_DECODE_PACE_TOK_S", "0"))
+        self._pacer = None
+        if pace_rate > 0:
+            from freetoken.engine.pacing import DecodePacer
+
+            self._pacer = DecodePacer(pace_rate, float(os.environ.get("FREETOKEN_DECODE_PACE_TAU_S", "60")))
+            logger.info_rank0(f"Decode pacing: <= {pace_rate} tok/s averaged over tau={self._pacer.tau} s")
+        from freetoken.models.glm_moe_dsa.execution import configure_glm_pipeline
+
+        configure_glm_pipeline(
+            config.glm_pipeline_parallel,
+            config.glm_pipeline_boundaries,
+            config.glm_expert_ranks,
+        )
         _adjust_config(config)
+        from freetoken.models.glm_moe_dsa.execution import glm_pipeline_plan
+
+        self._glm_plan = (
+            glm_pipeline_plan(
+                config.model_config.num_layers,
+                getattr(config.model_config.glm_dsa_args, "indexer_types", ()),
+            )
+            if config.model_config.glm_dsa_args is not None
+            else None
+        )
+        self._execution_comm = None
+        if self._glm_plan is not None and self._glm_plan.enabled:
+            from freetoken.distributed import DistributedCommunicator
+
+            self._execution_comm = DistributedCommunicator()
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
         torch.cuda.set_stream(self.stream)
@@ -387,8 +434,34 @@ class Engine:
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
+        if self._glm_plan is not None and self._glm_plan.expert_ranks:
+            from freetoken.models.glm_moe_dsa.execution import init_glm_execution_groups
+
+            init_glm_execution_groups(self._glm_plan, timeout=timedelta(seconds=config.distributed_timeout))
+            from freetoken.models.glm_moe_dsa.expert_parallel import (
+                configure_expert_parallel,
+            )
+
+            configure_expert_parallel(
+                self._glm_plan,
+                config.glm_static_placement,
+                num_moe_layers=(
+                    config.model_config.num_layers
+                    - config.model_config.first_k_dense_replace
+                ),
+                num_experts=config.model_config.num_experts,
+                first_moe_layer=config.model_config.first_k_dense_replace,
+                hidden_size=config.model_config.hidden_size,
+                top_k=config.model_config.num_experts_per_tok,
+                device=self.device,
+                dtype=self.dtype,
+            )
         free_min, free_max = self._sync_get_memory()
-        init_free_memory = free_max  # startup KV sizing keeps cross-rank MAX (unchanged)
+        init_free_memory = (
+            free_min
+            if self._glm_plan is not None and self._glm_plan.enabled
+            else free_max
+        )
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
@@ -424,7 +497,10 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes = int(self.model.load_host_tables(config) or 0)
-        if is_offload_moe_strategy(config.moe_strategy):
+        if (
+            is_offload_moe_strategy(config.moe_strategy)
+            and not (self._glm_plan is not None and self._glm_plan.is_expert)
+        ):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
@@ -459,7 +535,13 @@ class Engine:
         self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
         num_tokens = self.num_pages * config.page_size
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
-            config, self.num_pages, device=self.device, dtype=self.dtype
+            config,
+            self.num_pages,
+            device=self.device,
+            dtype=self.dtype,
+            expert_worker=(
+                self._glm_plan is not None and self._glm_plan.is_expert
+            ),
         )
 
         # ======================= Linear (GatedDeltaNet) state initialization ========================
@@ -494,9 +576,16 @@ class Engine:
         self.kv_cache.attach_page_table(self.page_table)
 
         # ======================= Attention backend initialization ========================
-        self.ctx.attn_backend = self.attn_backend = create_attention_backend(
-            config.attention_backend, config.model_config
-        )
+        if self._glm_plan is not None and self._glm_plan.is_expert:
+            from freetoken.models.glm_moe_dsa.execution import (
+                GlmExpertWorkerAttentionBackend,
+            )
+
+            self.ctx.attn_backend = self.attn_backend = GlmExpertWorkerAttentionBackend()
+        else:
+            self.ctx.attn_backend = self.attn_backend = create_attention_backend(
+                config.attention_backend, config.model_config
+            )
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
@@ -527,7 +616,13 @@ class Engine:
             cuda_graph_max_bs=config.cuda_graph_max_bs,
             free_memory=init_free_memory,
             max_seq_len=aligned_max_seq_len,
-            vocab_size=config.model_config.vocab_size,
+            vocab_size=(
+                1
+                if self._glm_plan is not None
+                and self._glm_plan.enabled
+                and not self._glm_plan.is_last
+                else config.model_config.vocab_size
+            ),
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
@@ -559,7 +654,10 @@ class Engine:
                 timeout=timedelta(seconds=config.distributed_timeout),
                 init_method=config.distributed_addr,
             )
-            tp_cpu_group = torch.distributed.new_group(backend="gloo")
+            # a gloo new_group defaults to 30 min, not this timeout; ranks wait here while a peer still loads
+            tp_cpu_group = torch.distributed.new_group(
+                backend="gloo", timeout=timedelta(seconds=config.distributed_timeout)
+            )
             assert tp_cpu_group is not None
         return tp_cpu_group
 
@@ -691,6 +789,16 @@ class Engine:
         decode_target = config.model_config.decode_target
         if decode_target == "cpu" and not cpu_layer_ids:
             decode_target = "gpu"
+        # Reject an explicit impossible cache geometry before constructing/touching
+        # hundreds of GiB of host expert banks.  Auto- and byte-budget sizing are
+        # resolved only after bank formats are known, so they keep the authoritative
+        # post-load validation below.
+        if not config.moe_cache_auto and config.moe_cache_mem is None:
+            _require_offload_cache_size(
+                config.moe_cache_size,
+                config.model_config.num_experts,
+                decode_target=decode_target,
+            )
         # split residency: where pinning is quota-capped (_pin_budget_bytes), pin only the GPU layers' banks and mlock the CPU layers'
         # uncapped hosts keep every bank pinned (CPU decode reads them the same; overlap prefill stays on)
         # not applied to plain --moe-strategy cpu; all-locked under a cap = --moe-strategy offload --moe-cpu-layers 1.0
@@ -736,8 +844,9 @@ class Engine:
                 for i in range(config.model_config.num_moe_layers)
             ]
         # read before the expert load, so a bad profile fails in seconds
+        # pipeline stages own different layers, so each reads its own profile file
         expert_counts = resolve_profile(
-            config.moe_cache_split, config.model_path,
+            config.moe_cache_split.replace("{rank}", str(config.tp_info.rank)), config.model_path,
             config.model_config.num_moe_layers, config.model_config.num_experts,
         )
         try:
@@ -803,7 +912,11 @@ class Engine:
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
-        _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
+        _require_offload_cache_size(
+            config.moe_cache_size,
+            config.model_config.num_experts,
+            decode_target=decode_target,
+        )
         pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
         if len(pools) > 1:
             logger.info_rank0(
@@ -863,6 +976,52 @@ class Engine:
             self._init_cpu_moe_executor(config, cache, layers)
         if decode_target == "hybrid":
             self._resolve_hybrid_fetch(config, cache)
+            # side-stream admission (OffloadMoeCache.hybrid_async); graph-capturable fork/join per forward
+            cache.hybrid_async = os.environ.get("FREETOKEN_MOE_HYBRID_ASYNC", "0") == "1"
+            cache.hybrid_async_defer = os.environ.get("FREETOKEN_MOE_HYBRID_ASYNC_DEFER", "0") == "1"
+            cache.hybrid_async_idle = os.environ.get("FREETOKEN_MOE_HYBRID_ASYNC_IDLE", "0") == "1"
+            if cache.hybrid_async_idle:
+                if not cache.hybrid_async or cache.hybrid_async_defer:
+                    raise ValueError(
+                        "FREETOKEN_MOE_HYBRID_ASYNC_IDLE=1 needs FREETOKEN_MOE_HYBRID_ASYNC=1 "
+                        "and excludes FREETOKEN_MOE_HYBRID_ASYNC_DEFER=1"
+                    )
+                if self._glm_plan is None or not self._glm_plan.enabled:
+                    raise ValueError(
+                        "FREETOKEN_MOE_HYBRID_ASYNC_IDLE=1 needs the GLM pipeline"
+                    )
+                cache.hybrid_async_idle_blocks = int(
+                    os.environ.get("FREETOKEN_MOE_HYBRID_ASYNC_IDLE_BLOCKS", "0")
+                )
+                if cache.hybrid_async_idle_blocks < 0:
+                    raise ValueError(
+                        "FREETOKEN_MOE_HYBRID_ASYNC_IDLE_BLOCKS must be non-negative"
+                    )
+            cache.prefill_promote = int(os.environ.get("FREETOKEN_MOE_PREFILL_PROMOTE", "0"))
+            cache.cpu_prefill_tokens = int(os.environ.get("FREETOKEN_MOE_CPU_PREFILL_TOKENS", "0"))
+            if cache.cpu_prefill_tokens > 0:
+                logger.info_rank0(f"MoE CPU short prefill: prefills of up to {cache.cpu_prefill_tokens} tokens")
+            if cache.prefill_promote > 0:
+                logger.info_rank0(f"MoE prefill promotion: up to {cache.prefill_promote} staged experts per layer")
+                if cache.cpu_prefill_tokens > 0:
+                    logger.warning_rank0(
+                        f"MoE prefill promotion applies only to prefills above {cache.cpu_prefill_tokens} tokens; "
+                        "shorter ones run on the CPU pool (FREETOKEN_MOE_CPU_PREFILL_TOKENS) and stage nothing to promote"
+                    )
+            if cache.hybrid_async:
+                logger.info_rank0(
+                    f"MoE hybrid async admission: max_fetch={cache.hybrid_max_fetch} "
+                    f"defer={cache.hybrid_async_defer}"
+                    + (
+                        f" idle=True blocks_per_bank={cache.hybrid_async_idle_blocks or 'inline'}"
+                        if cache.hybrid_async_idle
+                        else ""
+                    )
+                )
+        from freetoken.moe.route_trace import MoeDecodeDiagnostics
+
+        diag = MoeDecodeDiagnostics(cache, config.tp_info.rank, config.model_config.num_experts_per_tok, pacer=self._pacer)
+        self._moe_diag = diag if diag.enabled else None
         self.ctx.moe_offload_cache = cache
         self.moe_offload_cache = cache
         return cache
@@ -946,9 +1105,21 @@ class Engine:
             )
         # Decode batches never exceed max_running_req, but CUDA-graph padding can
         # round a batch up to the largest captured size; cover both.
-        max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
+        max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1,
+                         int(os.environ.get("FREETOKEN_MOE_CPU_PREFILL_TOKENS", "0")))
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
+        placement = None
+        if self._glm_plan is not None and self._glm_plan.enabled:
+            from freetoken.moe.cpu_executor import stage_placement
+
+            # Pipeline stages run one at a time, so every stage's pool shares the same
+            # worker cores; only the doorbell coordinators need cores of their own.
+            placement = stage_placement(
+                self._glm_plan.stage,
+                self._glm_plan.backbone_size,
+                config.moe_cpu_threads,
+            )
         executor = CpuMoeExecutor(
             cache,
             top_k=sample.top_k,
@@ -960,7 +1131,14 @@ class Engine:
             swiglu_alpha=float(sample.alpha),
             swiglu_limit=sample.limit,
             layer_formats=layer_formats,
+            placement=placement,
         )
+        if placement is not None:
+            logger.info(
+                "CPU MoE stage placement: rank=%d workers=%d cores %d..%d coordinator=%d spin_wait=%s",
+                self._glm_plan.rank, executor.num_threads, executor.core_ids[0], executor.core_ids[-1],
+                executor._coord_core, executor.spin_wait,
+            )
         cache.set_cpu_executor(executor)
         self.cpu_moe_executor = executor
 
@@ -976,7 +1154,8 @@ class Engine:
         )
         min_free_memory = int(free_mem_tensor[0].item())
         max_free_memory = -int(free_mem_tensor[1].item())
-        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024:
+        pipeline = self._glm_plan is not None and self._glm_plan.enabled
+        if max_free_memory - min_free_memory > 2 * 1024 * 1024 * 1024 and not pipeline:
             logger.error(
                 f"Memory across TP ranks are imbalanced:"
                 f" min {mem_GB(min_free_memory)}, max {mem_GB(max_free_memory)}"
@@ -1171,7 +1350,13 @@ class Engine:
             cuda_graph_max_bs=config.cuda_graph_max_bs,
             free_memory=free_min,
             max_seq_len=aligned_max_seq_len,
-            vocab_size=config.model_config.vocab_size,
+            vocab_size=(
+                1
+                if self._glm_plan is not None
+                and self._glm_plan.enabled
+                and not self._glm_plan.is_last
+                else config.model_config.vocab_size
+            ),
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
@@ -1179,11 +1364,58 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        if self._pacer is not None and batch.is_decode:
+            self._pacer.wait(batch.size)
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        diag = self._moe_diag
+        if diag is not None:
+            # the control file is read at prefill; only the route trace records from Python per layer
+            assert not (use_graph and diag.trace_dir), "the MoE route trace needs eager decode (--cuda-graph-max-bs 0)"
+            diag.before_forward(batch)
+        if (
+            (self._moe_reset_per_request or getattr(self.moe_offload_cache, "reset_per_request", False))
+            and not batch.is_decode
+            and self.moe_offload_cache is not None
+            and batch.reqs[0].uid != self._moe_last_reset_uid
+        ):
+            self._moe_last_reset_uid = batch.reqs[0].uid
+            self.moe_offload_cache.reset()
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
             logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+        if diag is not None:
+            diag.after_forward(batch)
+        cache = self.moe_offload_cache
+        if (
+            batch.is_decode
+            and cache is not None
+            and cache.collect_stats
+            and self._moe_stats_log_interval
+        ):
+            self._moe_stats_decode_steps += 1
+            if self._moe_stats_decode_steps % self._moe_stats_log_interval == 0:
+                # One bounded device sync at an explicitly requested diagnostic
+                # checkpoint.  Never enabled in accepted timing profiles.
+                stats = cache.decode_miss_stats()
+                copy = cache.decode_copy_stats()
+                logger.info(
+                    "MoE decode stats checkpoint rank=%d steps=%d active=%.6f "
+                    "missing=%.6f miss_rate=%.9f layer_calls=%d fetched=%.6f cpu=%.6f "
+                    "copy_rows=%d copy_gib=%.6f copy_gib_per_step=%.6f pace_slept_s=%.3f",
+                    self._diagnostic_rank,
+                    self._moe_stats_decode_steps,
+                    stats["active_per_layer"],
+                    stats["missing_per_layer"],
+                    stats["miss_rate"],
+                    stats["layer_calls"],
+                    stats["fetched_per_layer"],
+                    stats["cpu_per_layer"],
+                    copy["rows"],
+                    copy["bytes"] / 2**30,
+                    copy["bytes_per_step"] / 2**30,
+                    self._pacer.slept if self._pacer is not None else 0.0,
+                )
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
@@ -1193,7 +1425,22 @@ class Engine:
             req.complete_one()
 
         batch_logits = logits[: batch.size]
-        next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        glm_nonfinal = (
+            self._glm_plan is not None
+            and self._glm_plan.enabled
+            and not self._glm_plan.is_last
+        )
+        if glm_nonfinal:
+            next_tokens_gpu = torch.empty(
+                batch.size, dtype=torch.int32, device=self.device
+            )
+        else:
+            next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        if self._glm_plan is not None and self._glm_plan.enabled:
+            assert self._execution_comm is not None
+            next_tokens_gpu = self._execution_comm.broadcast(
+                next_tokens_gpu, self._glm_plan.final_rank
+            )
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
@@ -1705,10 +1952,118 @@ def _adjust_config(config: EngineConfig):
     single_stream_only = getattr(model_config, "single_stream_only", False)
     is_dsv4 = getattr(model_config, "dsv4_args", None) is not None
     is_dsv41 = getattr(model_config, "dsv41_args", None) is not None
+    is_glm_dsa = getattr(model_config, "glm_dsa_args", None) is not None
     has_swa_attention = getattr(model_config, "has_swa_attention", False)
     has_linear_attention = getattr(model_config, "has_linear_attention", False)
     is_moe = getattr(model_config, "is_moe", False)
     expert_quant = getattr(model_config, "expert_quant", "none")
+
+    glm_pipeline = getattr(config, "glm_pipeline_parallel", False)
+    glm_boundaries = getattr(config, "glm_pipeline_boundaries", None)
+    glm_expert_ranks = tuple(getattr(config, "glm_expert_ranks", None) or ())
+    glm_static_placement = getattr(config, "glm_static_placement", None)
+    tp_info = getattr(config, "tp_info", None)
+    if glm_pipeline:
+        if not is_glm_dsa:
+            raise ValueError(
+                "--glm-pipeline-parallel is valid only for full GLM DSA models"
+            )
+        if tp_info is None or tp_info.size <= 1:
+            raise ValueError(
+                "--glm-pipeline-parallel requires --tensor-parallel-size > 1"
+            )
+        if config.distributed_timeout == EngineConfig.distributed_timeout:
+            # Stage-local checkpoint volumes differ, so a fast stage may wait at
+            # a load barrier while a slower stage is still reading its bank.
+            override("distributed_timeout", 900.0)
+        from dataclasses import replace
+        from freetoken.models.glm_moe_dsa.execution import glm_pipeline_plan
+
+        plan = glm_pipeline_plan(
+            model_config.num_layers, model_config.glm_dsa_args.indexer_types
+        )
+        if glm_expert_ranks and glm_static_placement is None:
+            raise ValueError(
+                "--glm-expert-ranks requires --glm-static-placement"
+            )
+        if plan.is_expert and config.num_page_override is None and config.num_token_override is None:
+            raise ValueError(
+                "GLM expert-only ranks need an explicit --num-token or --num-pages "
+                "so their metadata-only KV pool shares the backbone capacity"
+            )
+        object.__setattr__(model_config, "local_layer_ids", plan.layer_ids)
+        object.__setattr__(
+            model_config,
+            "attention_groups",
+            tuple(
+                replace(
+                    group,
+                    layer_ids=tuple(i for i in group.layer_ids if i in plan.layer_ids),
+                    num_index_layers=sum(
+                        model_config.glm_dsa_args.indexer_types[i] == "full"
+                        for i in plan.layer_ids
+                    ),
+                )
+                for group in model_config.attention_groups
+            ),
+        )
+        logger.info(
+            "GLM pipeline stage: rank=%d/%d role=%s layers=[%d,%d) local_moe_layers=%d",
+            plan.rank,
+            plan.world_size,
+            "expert" if plan.is_expert else f"backbone-{plan.stage}",
+            plan.start_layer,
+            plan.stop_layer,
+            model_config.num_moe_layers,
+        )
+    elif glm_boundaries is not None:
+        raise ValueError(
+            "--glm-pipeline-boundaries requires --glm-pipeline-parallel"
+        )
+    elif glm_expert_ranks or glm_static_placement is not None:
+        raise ValueError(
+            "--glm-expert-ranks/--glm-static-placement require --glm-pipeline-parallel"
+        )
+
+    moe_cache_sizes = getattr(config, "moe_cache_sizes", None)
+    if moe_cache_sizes is not None:
+        if not is_moe:
+            raise ValueError("--moe-cache-sizes is valid only for MoE models")
+        if tp_info is None or tp_info.size <= 1:
+            raise ValueError(
+                "--moe-cache-sizes requires --tensor-parallel-size > 1"
+            )
+        if len(moe_cache_sizes) != tp_info.size:
+            raise ValueError(
+                "--moe-cache-sizes needs one value per worker rank: "
+                f"expected {tp_info.size}, got {len(moe_cache_sizes)}"
+            )
+        expert_rank_set = set(glm_expert_ranks)
+        if any(
+            value <= 0
+            for rank, value in enumerate(moe_cache_sizes)
+            if rank not in expert_rank_set
+        ):
+            raise ValueError(
+                "--moe-cache-sizes values must be positive on backbone ranks"
+            )
+        if any(
+            value < 0
+            for rank, value in enumerate(moe_cache_sizes)
+            if rank in expert_rank_set
+        ):
+            raise ValueError(
+                "--moe-cache-sizes values must be non-negative on expert-only ranks"
+            )
+        override("moe_cache_size", moe_cache_sizes[tp_info.rank])
+        override("moe_cache_rate", None)
+        override("moe_cache_auto", False)
+        logger.info(
+            "Rank-local MoE cache: rank=%d/%d slots=%d",
+            tp_info.rank,
+            tp_info.size,
+            moe_cache_sizes[tp_info.rank],
+        )
 
     if not is_moe:
         # A dense model has no routed experts: the MoE knobs are inert, and the offload family

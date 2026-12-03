@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -37,8 +38,18 @@
 #endif
 
 #include "format.h"
+#include "kernels/q8k_avx2.h"
 #include "gpu_sync.h"
 #include "gpu_sync_io.h"
+
+// Stage warm wait (default off) uses AMD user-mode MONITORX/MWAITX.
+#if CPU_MOE_X86 && !defined(_MSC_VER)
+#include <cpuid.h>
+#include <x86intrin.h>
+#define CPU_MOE_WARM 1
+#else
+#define CPU_MOE_WARM 0
+#endif
 
 namespace freetoken::cpu_moe {
 
@@ -52,6 +63,22 @@ std::unique_ptr<MoeFormat> make_gguf_scaled_format(const MoeParams& p, const For
 void set_ggml_cpu(uintptr_t addr);
 
 namespace {
+
+#if CPU_MOE_WARM
+// MONITORX arms a cache-line monitor; MWAITX (timer enabled, C1 hint) halts this logical CPU until
+// the line is written or the TSC budget elapses. Unlike a futex sleep it keeps schedutil seeing the
+// CPU busy, so the worker's clock does not drop between back-to-back layer tasks.
+inline bool cpu_has_monitorx() {
+  unsigned a, b, c, d;
+  return __get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 29));
+}
+__attribute__((target("mwaitx"))) inline void warm_arm(const void* line) {
+  _mm_monitorx(const_cast<void*>(line), 0, 0);
+}
+__attribute__((target("mwaitx"))) inline void warm_halt(uint32_t tsc_cycles) { _mm_mwaitx(2, 0, tsc_cycles); }
+// Longest single MWAITX slice: bounds the shutdown latency of a waiting worker.
+constexpr uint64_t kWarmSliceCycles = 100000;
+#endif
 
 inline void pin_this_thread(int cpu) {
 #if CPU_MOE_HAS_AFFINITY
@@ -150,7 +177,36 @@ struct CpuMoeExecutor {
   // Spin-then-park waits. Off unless the Python wrapper finds spare CPUs for the spinners.
   static constexpr auto kSpinWindow = std::chrono::milliseconds(50);
   std::atomic<bool> spin_wait{false};
+  // Pools that share cores with other pipeline stages park between steps but may spin between
+  // their own stage's layer tasks: a stage runs its layers back to back while the other stages
+  // wait, and parks after its last local layer. > 0 enables it with this window in us.
+  std::atomic<int64_t> stage_spin_us{0};
+  // Stage warm wait (default off): between this stage's own layer tasks the workers wait in
+  // MWAITX on `submitted` for up to warm_cycles, then park; after the stage's last layer they park
+  // at once, so stages that share the worker cores never hold each other's CPUs.
+  std::atomic<uint64_t> warm_cycles{0};
+  uint64_t warm_tsc_hz = 0;
   bool coord_pinned = false;
+
+  // Optional per-task submit->complete timing (A/B instrumentation, default off).
+  struct TaskTiming {
+    int32_t layer;
+    int32_t num_tokens;
+    int32_t cpu_routes;
+    int64_t ns;
+  };
+  std::mutex timing_mtx;
+  std::vector<TaskTiming> timings;
+  std::atomic<size_t> timing_cap{0};
+
+  // Multirow tiling for multi-token tasks (default off): pass 1 items are (distinct expert, row block) and loop
+  // over that expert's routes, so its weight block is read from DRAM once per task instead of once per token;
+  // pass 2 items are row blocks that loop over every token. Each output value is the same dot product with the
+  // same per-token route order, so results are bit-identical to the per-token tiling.
+  std::atomic<bool> multirow_enabled{false};
+  bool multirow_task = false;
+  std::vector<int32_t> mr_experts, mr_start, mr_routes;  // distinct experts, their route ranges, routes r = tok * top_k + k
+  int mr_tokens = 0;
 
   // Work split of the current task.
   alignas(64) std::atomic<int64_t> p1_next{0};
@@ -237,6 +293,20 @@ struct CpuMoeExecutor {
 
   const MoeFormat& format_of(const MoeTask& t) const { return *fmts[layer_fmt[t.layer]]; }
 
+  int32_t count_routes(const MoeTask& t) const {
+    const int64_t n = static_cast<int64_t>(t.num_tokens) * params.top_k;
+    int32_t routes = 0;
+    for (int64_t i = 0; i < n; ++i) routes += io_ids[i] >= 0 && io_ids[i] < num_experts;
+    return routes;
+  }
+
+  void record_timing(const MoeTask& t, int32_t routes, std::chrono::steady_clock::duration d) {
+    std::lock_guard<std::mutex> lk(timing_mtx);
+    if (timings.size() < timing_cap.load(std::memory_order_relaxed))
+      timings.push_back({static_cast<int32_t>(t.layer), static_cast<int32_t>(t.num_tokens), routes,
+                         std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()});
+  }
+
   // Whether any route of the task names an expert; do_pass1 and do_pass2 skip the others.
   bool has_routes(const MoeTask& t) const {
     const int64_t n = static_cast<int64_t>(t.num_tokens) * params.top_k;
@@ -269,6 +339,55 @@ struct CpuMoeExecutor {
     const int i1 = std::min(I, i0 + kRowBlock);
     format_of(t).gate_up(static_cast<int>(t.layer), e, tok, i0, i1, io_x + (size_t)tok * H, w_in,
                          g_scratch.data() + ((size_t)tok * top_k + k) * I);
+  }
+
+  // Multirow pass 1 item p = one kRowBlock block of one distinct expert, for every route to it.
+  void do_pass1_multi(const MoeTask& t, int64_t p) {
+    const int top_k = params.top_k, H = params.H, I = params.I;
+    const int64_t ib = p % n_iblk;
+    const int64_t ex = p / n_iblk;
+    const int e = mr_experts[ex];
+    const int i0 = static_cast<int>(ib) * kRowBlock;
+    const int i1 = std::min(I, i0 + kRowBlock);
+    const MoeFormat& f = format_of(t);
+    for (int32_t j = mr_start[ex]; j < mr_start[ex + 1]; ++j) {
+      const int32_t r = mr_routes[j];
+      const int tok = r / top_k;
+      const float w_in = apply_on_input ? io_w[r] : 1.0f;
+      f.gate_up(static_cast<int>(t.layer), e, tok, i0, i1, io_x + (size_t)tok * H, w_in, g_scratch.data() + (size_t)r * I);
+    }
+  }
+
+  // Multirow pass 2 item p = one kRowBlock block of every token's output row.
+  void do_pass2_multi(const MoeTask& t, int64_t p) {
+    for (int tok = 0; tok < mr_tokens; ++tok) do_pass2(t, static_cast<int64_t>(tok) * n_hblk + p);
+  }
+
+  // Group a multi-token task's routes by expert (counting sort; experts and routes in ascending order).
+  void build_multirow(int num_tokens) {
+    const int top_k = params.top_k;
+    mr_start.assign(static_cast<size_t>(num_experts) + 1, 0);
+    for (int64_t r = 0; r < static_cast<int64_t>(num_tokens) * top_k; ++r) {
+      const int e = io_ids[r];
+      if (e >= 0 && e < num_experts) ++mr_start[e + 1];
+    }
+    mr_experts.clear();
+    for (int e = 0; e < num_experts; ++e) {
+      if (mr_start[e + 1] > 0) mr_experts.push_back(e);
+      mr_start[e + 1] += mr_start[e];
+    }
+    mr_routes.resize(mr_start[num_experts]);
+    std::vector<int32_t> fill(mr_start.begin(), mr_start.end() - 1);
+    for (int64_t r = 0; r < static_cast<int64_t>(num_tokens) * top_k; ++r) {
+      const int e = io_ids[r];
+      if (e >= 0 && e < num_experts) mr_routes[fill[e]++] = static_cast<int32_t>(r);
+    }
+    // compact the per-expert starts to the distinct experts' order
+    std::vector<int32_t> start(mr_experts.size() + 1);
+    for (size_t i = 0; i < mr_experts.size(); ++i) start[i] = mr_start[mr_experts[i]];
+    start[mr_experts.size()] = mr_start[num_experts];
+    mr_start.swap(start);
+    mr_tokens = num_tokens;
   }
 
   // Pass 2 item p = one kRowBlock block of one token's output row, summed over its routes.
@@ -309,7 +428,8 @@ struct CpuMoeExecutor {
     for (;;) {
       int64_t p = p1_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p1_total) break;
-      do_pass1(t, p);
+      if (multirow_task) do_pass1_multi(t, p);
+      else do_pass1(t, p);
     }
     barrier(local_sense);
     // Prepare the intermediate rows (per token,route) for the down GEMV, see prep_inter.
@@ -326,7 +446,8 @@ struct CpuMoeExecutor {
     for (;;) {
       int64_t p = p2_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p2_total) break;
-      do_pass2(t, p);
+      if (multirow_task) do_pass2_multi(t, p);
+      else do_pass2(t, p);
     }
   }
 
@@ -336,14 +457,37 @@ struct CpuMoeExecutor {
     uint64_t my_gen = 0;
     using wclk = std::chrono::steady_clock;
     auto last_active = wclk::now();
+    bool more_in_stage = false;  // the last task was not this executor's final local layer
     for (;;) {
       uint64_t gen = submitted.load(std::memory_order_acquire);
-      if (gen == my_gen && spin_wait.load(std::memory_order_relaxed)) {
+      const int64_t stage_us = stage_spin_us.load(std::memory_order_relaxed);
+#if CPU_MOE_WARM
+      if (gen == my_gen && more_in_stage) {
+        if (const uint64_t budget = warm_cycles.load(std::memory_order_relaxed)) {
+          const uint64_t start = __rdtsc();
+          while (gen == my_gen) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            const uint64_t spent = __rdtsc() - start;
+            if (spent >= budget) break;
+            warm_arm(&submitted);
+            gen = submitted.load(std::memory_order_acquire);
+            if (gen != my_gen) break;
+            warm_halt(static_cast<uint32_t>(std::min(budget - spent, kWarmSliceCycles)));
+            gen = submitted.load(std::memory_order_acquire);
+          }
+        }
+      }
+#endif
+      const bool spin = spin_wait.load(std::memory_order_relaxed) || (stage_us > 0 && more_in_stage);
+      if (gen == my_gen && spin) {
+        const auto window = spin_wait.load(std::memory_order_relaxed)
+                                ? std::chrono::duration_cast<wclk::duration>(kSpinWindow)
+                                : std::chrono::duration_cast<wclk::duration>(std::chrono::microseconds(stage_us));
         unsigned polls = 0;
         while (gen == my_gen) {
           cpu_relax();
           if (stop.load(std::memory_order_relaxed)) return;
-          if ((++polls & 1023u) == 0 && wclk::now() - last_active > kSpinWindow) break;
+          if ((++polls & 255u) == 0 && wclk::now() - last_active > window) break;
           gen = submitted.load(std::memory_order_acquire);
         }
       }
@@ -355,6 +499,7 @@ struct CpuMoeExecutor {
       }
       // submit() writes cur_task before the release store to `submitted`.
       my_gen = gen;
+      more_in_stage = static_cast<int>(cur_task.layer) + 1 < num_layers;
       run_task_body(cur_task);
       last_active = wclk::now();
       if (done_count.fetch_add(1) + 1 == num_threads) {
@@ -370,8 +515,15 @@ struct CpuMoeExecutor {
   void submit(MoeTask t) {
     const int num_tokens = static_cast<int>(t.num_tokens);
     MoeFormat& fmt = *fmts[layer_fmt[t.layer]];
-    p1_total = static_cast<int64_t>(num_tokens) * params.top_k * n_iblk;
-    p2_total = static_cast<int64_t>(num_tokens) * n_hblk;
+    multirow_task = num_tokens > 1 && multirow_enabled.load(std::memory_order_relaxed);
+    if (multirow_task) {
+      build_multirow(num_tokens);
+      p1_total = static_cast<int64_t>(mr_experts.size()) * n_iblk;
+      p2_total = n_hblk;
+    } else {
+      p1_total = static_cast<int64_t>(num_tokens) * params.top_k * n_iblk;
+      p2_total = static_cast<int64_t>(num_tokens) * n_hblk;
+    }
     prt_total = fmt.preps_inter() ? static_cast<int64_t>(num_tokens) * params.top_k : 0;
     p1_next.store(0, std::memory_order_relaxed);
     p2_next.store(0, std::memory_order_relaxed);
@@ -452,6 +604,12 @@ struct CpuMoeExecutor {
     if (gpu_sync) gpu_sync->cpu_done();
   }
 
+  static int64_t hot_window_ms() {
+    const char* v = std::getenv("FREETOKEN_CPU_MOE_HOT_WINDOW_MS");
+    const int64_t ms = v ? std::strtoll(v, nullptr, 10) : 50;
+    return ms > 0 ? ms : 50;
+  }
+
   void coordinator_loop() {
     // Idle backoff (edge-device friendliness): spin hot only while decode traffic is
     // flowing, with a TIME-based hot window (an iteration count varies 2-6x with pause
@@ -464,7 +622,9 @@ struct CpuMoeExecutor {
     // MoE layer after an idle period (irrelevant next to prefill). The clock is sampled
     // every 1024 empty polls (~0.1-1 ms) to keep the hot loop cheap.
     using coord_clock = std::chrono::steady_clock;
-    constexpr auto kHotWindow = std::chrono::milliseconds(50);
+    // FREETOKEN_CPU_MOE_HOT_WINDOW_MS widens the hot window for executors that idle between
+    // bursts by design (pipeline stages wait for the other stages every token).
+    const auto kHotWindow = std::chrono::milliseconds(hot_window_ms());
     constexpr int64_t kSleepCapUs = 2000;
     auto last_active = coord_clock::now();
     unsigned empty_polls = 0;  // unsigned: the hot-phase ++ must not overflow into UB
@@ -475,14 +635,24 @@ struct CpuMoeExecutor {
       if (word != 0) {
         const MoeTask t = from_word(word);
         if (has_routes(t)) {
+          const bool timed = timing_cap.load(std::memory_order_relaxed) > 0;
+          const auto t0 = timed ? coord_clock::now() : coord_clock::time_point{};
           submit(t);
-          sync(coord_pinned && spin_wait.load(std::memory_order_relaxed));
+          // a pinned coordinator owns its core, so it may always spin for the pool's completion
+          sync(coord_pinned && (spin_wait.load(std::memory_order_relaxed) ||
+                                stage_spin_us.load(std::memory_order_relaxed) > 0 ||
+                                warm_cycles.load(std::memory_order_relaxed) > 0));
+          const auto elapsed = timed ? coord_clock::now() - t0 : coord_clock::duration{};
+          // counted before done: afterwards the GPU may publish the next task's ids
+          const int32_t routes = timed ? count_routes(t) : 0;
+          // Release: the workers' y stores are visible before the GPU sees done.
+          gpu_sync->cpu_done();
+          if (timed) record_timing(t, routes, elapsed);  // after done: the record stays off the GPU's critical path
         } else {
           // What the pool would write for a task without routes, minus its fork and join.
           std::memset(io_y, 0, sizeof(bf16_t) * t.num_tokens * params.H);
+          gpu_sync->cpu_done();
         }
-        // Release: the workers' y stores are visible before the GPU sees done.
-        gpu_sync->cpu_done();
         flag_served.fetch_add(1, std::memory_order_relaxed);
         last_active = coord_clock::now();
         empty_polls = 0;
@@ -513,8 +683,12 @@ struct CpuMoeExecutor {
 
   // Eager (non-graph) path: run one task to completion on the pool.
   void run(int layer_id, int num_tokens) {
-    submit(task(layer_id, num_tokens));
+    const MoeTask t = task(layer_id, num_tokens);
+    const bool timed = timing_cap.load(std::memory_order_relaxed) > 0;
+    const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    submit(t);
     sync();
+    if (timed) record_timing(t, count_routes(t), std::chrono::steady_clock::now() - t0);
   }
 
   static void CUDART_CB submit_cb(void* ud) {
@@ -565,7 +739,49 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("set_spin_wait",
            [](CpuMoeExecutor& e, bool v) { e.spin_wait.store(v, std::memory_order_relaxed); },
            py::arg("enabled"))
-      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
+      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); })
+      .def("set_stage_spin_us",
+           [](CpuMoeExecutor& e, int64_t us) { e.stage_spin_us.store(us, std::memory_order_relaxed); },
+           py::arg("us"))
+      .def("set_warm_wait_us",
+           [](CpuMoeExecutor& e, int64_t us) {
+             if (us < 0 || us > 100000) throw std::invalid_argument("warm wait must be 0..100000 us");
+#if CPU_MOE_WARM
+             if (us > 0 && !freetoken::cpu_moe::cpu_has_monitorx()) throw std::invalid_argument("warm wait requires MONITORX/MWAITX");
+             // Safe to change while serving: workers only watch `submitted`, which submit() publishes
+             // whether or not warm waiting is on; a wait already in progress keeps its old budget.
+             if (us > 0 && e.warm_tsc_hz == 0) {
+               // Calibrate the TSC against steady_clock once (~20 ms).
+               const auto t0 = std::chrono::steady_clock::now();
+               const uint64_t c0 = __rdtsc();
+               std::this_thread::sleep_for(std::chrono::milliseconds(20));
+               const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+               e.warm_tsc_hz = static_cast<uint64_t>(static_cast<double>(__rdtsc() - c0) / s);
+             }
+             e.warm_cycles.store(us > 0 ? static_cast<uint64_t>(us) * e.warm_tsc_hz / 1000000 : 0);
+#else
+             if (us > 0) throw std::invalid_argument("warm wait requires x86 MONITORX/MWAITX");
+#endif
+           },
+           py::arg("us"))
+      .def("warm_wait_cycles", [](const CpuMoeExecutor& e) { return e.warm_cycles.load(); })
+      .def("set_multirow",
+           [](CpuMoeExecutor& e, bool on) { e.multirow_enabled.store(on, std::memory_order_relaxed); },
+           py::arg("enabled"))
+      .def("set_task_timing",
+           [](CpuMoeExecutor& e, int64_t capacity) {
+             std::lock_guard<std::mutex> lk(e.timing_mtx);
+             e.timings.clear();
+             e.timings.reserve(static_cast<size_t>(std::max<int64_t>(capacity, 0)));
+             e.timing_cap.store(static_cast<size_t>(std::max<int64_t>(capacity, 0)));
+           },
+           py::arg("capacity"))
+      .def("task_timings", [](CpuMoeExecutor& e) {
+        std::lock_guard<std::mutex> lk(e.timing_mtx);
+        py::list out;
+        for (const auto& r : e.timings) out.append(py::make_tuple(r.layer, r.num_tokens, r.cpu_routes, r.ns));
+        return out;
+      });
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
   m.def("host_func_capture_safe", &GpuSync::host_func_capture_safe);
@@ -578,6 +794,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("max_generic_act_id", []() { return static_cast<int>(freetoken::cpu_moe::ACT_SWIGLU_CLAMP); });
   // The ggml-cpu variant the gguf format calls: the kernel table address that freetoken.kernel.ggml_cpu.select() returns.
   m.def("set_ggml_cpu", &freetoken::cpu_moe::set_ggml_cpu, py::arg("api"));
+  // C01 (default off): (requested, [(role, activation type, k, engaged, reason)]) for every GGUF format built in this process
+  m.def("q8k_avx2_status", []() {
+    py::list out;
+    for (const auto& d : freetoken::cpu_moe::c01_status()) out.append(py::make_tuple(d.role, d.act_type, d.k, d.engaged, d.reason));
+    return py::make_tuple(freetoken::cpu_moe::c01_requested(), out);
+  });
   m.def("weight_formats", []() {
     py::list names;
     for (const auto& f : freetoken::cpu_moe::kFormats) names.append(f.first);

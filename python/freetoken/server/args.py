@@ -54,8 +54,8 @@ class ServerArgs(SchedulerConfig):
     # "model": fill unspecified request sampling params from generation_config.json
     # (temperature/top_k/top_p), like sglang. "none": use framework defaults only.
     sampling_defaults: str = "model"
-    # Default max output (decode) tokens for a request that omits one. None falls back to the
-    # adapter's built-in default (32k).
+    # Output (decode) budget for a request that omits one, in every protocol. None: the model's
+    # context length (max_seq_len), which the scheduler clamps to what the prompt leaves.
     max_output_tokens: int | None = None
     # Report the prefix-cache hit in each response's usage block (OpenAI
     # prompt_tokens_details.cached_tokens, Anthropic cache_read_input_tokens, Responses
@@ -329,6 +329,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--distributed-timeout",
+        type=float,
+        default=ServerArgs.distributed_timeout,
+        help=(
+            "Distributed process-group timeout in seconds. Large heterogeneous "
+            "pipeline loads may need substantially longer than the default."
+        ),
+    )
+
+    parser.add_argument(
         "--max-running-requests",
         type=int,
         dest="max_running_req",
@@ -347,7 +357,11 @@ def parse_args(
         "--max-output-tokens",
         type=_positive_int,
         default=ServerArgs.max_output_tokens,
-        help="Default max output tokens for requests that omit one (default 32k).",
+        help=(
+            "Output-token budget for requests that omit one (every protocol). Unset: the model's "
+            "context length (max_seq_len). Explicit request values always win, and the scheduler "
+            "clamps every budget to the context left after the prompt."
+        ),
     )
 
     parser.add_argument(
@@ -407,6 +421,40 @@ def parse_args(
         type=int,
         default=ServerArgs.cuda_graph_max_bs,
         help="The maximum batch size for CUDA graph capture. None means auto-tuning based on the GPU memory.",
+    )
+
+    parser.add_argument(
+        "--glm-pipeline-parallel",
+        action="store_true",
+        default=ServerArgs.glm_pipeline_parallel,
+        help=(
+            "Serve full GLM DSA by assigning contiguous complete layers, KV, and "
+            "expert banks to the worker ranks instead of tensor parallelism."
+        ),
+    )
+    parser.add_argument(
+        "--glm-pipeline-boundaries",
+        type=lambda value: tuple(int(v) for v in value.split(",") if v),
+        default=ServerArgs.glm_pipeline_boundaries,
+        help=(
+            "Comma-separated internal layer cuts for --glm-pipeline-parallel; "
+            "cuts must begin full IndexShare layers."
+        ),
+    )
+    parser.add_argument(
+        "--glm-expert-ranks",
+        type=lambda value: tuple(int(v) for v in value.split(",") if v),
+        default=ServerArgs.glm_expert_ranks,
+        help=(
+            "Comma-separated tail worker ranks that hold static GLM routed experts "
+            "and execute no transformer layers or KV attention."
+        ),
+    )
+    parser.add_argument(
+        "--glm-static-placement",
+        type=str,
+        default=ServerArgs.glm_static_placement,
+        help="StaticPlacement JSON used by --glm-expert-ranks.",
     )
 
     parser.add_argument(
@@ -721,6 +769,15 @@ def parse_args(
         help="The number of unified MoE expert slots on GPU.",
     )
     moe_cache_group.add_argument(
+        "--moe-cache-sizes",
+        type=lambda value: tuple(int(v) for v in value.split(",") if v),
+        default=ServerArgs.moe_cache_sizes,
+        help=(
+            "Comma-separated unified MoE expert slot counts in worker-rank order; "
+            "use for heterogeneous pipeline/EP GPUs."
+        ),
+    )
+    moe_cache_group.add_argument(
         "--moe-cache-rate",
         type=_parse_moe_cache_rate,
         default=ServerArgs.moe_cache_rate,
@@ -765,8 +822,8 @@ def parse_args(
         default=ServerArgs.moe_cache_split,
         help=(
             "How pools share the slots: equal (by layer count), or profile:<path> = by expert use from a "
-            "profile file. With --moe-strategy offload, a pool smaller than the expert count limits the "
-            "decode batch to its slots / top_k."
+            "profile file ({rank} in the path is replaced by the worker rank). With --moe-strategy offload, "
+            "a pool smaller than the expert count limits the decode batch to its slots / top_k."
         ),
     )
 
@@ -775,6 +832,16 @@ def parse_args(
         default=ServerArgs.moe_cache_policy,
         choices=["lru"],
         help="The unified MoE cache eviction policy.",
+    )
+
+    parser.add_argument(
+        "--moe-collect-stats",
+        action="store_true",
+        default=ServerArgs.moe_collect_stats,
+        help=(
+            "Collect device-side routed-expert active/miss/call counters. "
+            "Intended for bounded diagnostics; leave disabled for accepted timing."
+        ),
     )
 
     parser.add_argument(
@@ -940,6 +1007,7 @@ def parse_args(
 
     _no_cache_flag = (
         kwargs["moe_cache_size"] == 0
+        and kwargs["moe_cache_sizes"] is None
         and not kwargs["moe_cache_auto"]
         and kwargs["moe_cache_mem"] is None
         and (kwargs["moe_cache_rate"] is None or kwargs["moe_cache_rate"] == 0)

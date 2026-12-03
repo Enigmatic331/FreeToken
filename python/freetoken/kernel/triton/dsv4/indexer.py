@@ -223,4 +223,111 @@ def indexer_decode_logits(
     return out
 
 
-__all__ = ["indexer_logits", "indexer_decode_logits"]
+@triton.jit
+def _indexer_logits_tiled_causal_kernel(
+    q_ptr, k_ptr, w_ptr, out_ptr,
+    S, T, start_pos,
+    stride_qs, stride_qh, stride_qd,
+    stride_kt, stride_kd,
+    stride_ws, stride_wh,
+    stride_os, stride_ot,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    GROUPS_S: tl.constexpr,
+):
+    """Query-tiled causal Lightning-Indexer scoring: reuses each loaded [BLOCK_T, D] key tile
+    across BLOCK_S = 4 * GROUPS_S queries, skips future tiles above the causal diagonal early,
+    and emits -inf directly for columns >= start_pos + s + 1 so downstream topk needs no
+    full [S, T] int64/where mask transient."""
+    BLOCK_S: tl.constexpr = 4 * GROUPS_S
+    pid_s = tl.program_id(0)
+    pid_t = tl.program_id(1)
+
+    s_base = pid_s * BLOCK_S
+    t_base = pid_t * BLOCK_T
+    offs_t = t_base + tl.arange(0, BLOCK_T)
+    t_mask = offs_t < T
+
+    # Every query in this tile has s <= min(s_base + BLOCK_S, S) - 1; if t_base is strictly past
+    # the maximum causally visible key, fill -inf and exit without loading Q or K.
+    max_s = tl.minimum(s_base + BLOCK_S, S) - 1
+    if t_base >= start_pos + max_s + 1:
+        neg_inf = tl.full((4, BLOCK_T), float("-inf"), tl.float32).to(out_ptr.dtype.element_ty)
+        for g in tl.static_range(GROUPS_S):
+            s_rows = s_base + g * 4 + tl.arange(0, 4)
+            out_ptrs = out_ptr + s_rows[:, None] * stride_os + offs_t[None, :] * stride_ot
+            tl.store(out_ptrs, neg_inf, mask=(s_rows[:, None] < S) & t_mask[None, :])
+        return
+
+    offs_d = tl.arange(0, D)
+    k_ptrs = k_ptr + offs_t[:, None] * stride_kt + offs_d[None, :] * stride_kd
+    k_tile = tl.load(k_ptrs, mask=t_mask[:, None], other=0.0)
+    k_tile_t = tl.trans(k_tile)
+
+    q_local = tl.arange(0, 4 * BLOCK_H)
+    s_off = q_local // BLOCK_H
+    h_idx = q_local % BLOCK_H
+    h_mask = h_idx < H
+
+    for g in tl.static_range(GROUPS_S):
+        s_grp = s_base + g * 4 + s_off
+        q_mask = (s_grp < S) & h_mask
+        q_ptrs = q_ptr + s_grp[:, None] * stride_qs + h_idx[:, None] * stride_qh + offs_d[None, :] * stride_qd
+        q_blk = tl.load(q_ptrs, mask=q_mask[:, None], other=0.0)
+        w_blk = tl.load(w_ptr + s_grp * stride_ws + h_idx * stride_wh, mask=q_mask, other=0.0).to(tl.float32)
+
+        acc = tl.dot(q_blk, k_tile_t)  # [4 * BLOCK_H, BLOCK_T] fp32
+        acc = tl.maximum(acc, 0.0) * w_blk[:, None]
+        logits = tl.sum(tl.reshape(acc, (4, BLOCK_H, BLOCK_T)), axis=1)  # [4, BLOCK_T] fp32
+
+        s_rows = s_base + g * 4 + tl.arange(0, 4)
+        live_col = start_pos + s_rows + 1
+        causal_mask = offs_t[None, :] < live_col[:, None]
+        logits = tl.where(causal_mask, logits, float("-inf")).to(out_ptr.dtype.element_ty)
+
+        out_ptrs = out_ptr + s_rows[:, None] * stride_os + offs_t[None, :] * stride_ot
+        tl.store(out_ptrs, logits, mask=(s_rows[:, None] < S) & t_mask[None, :])
+
+
+def indexer_logits_causal(
+    q: torch.Tensor,        # [S, H, D] bf16
+    k: torch.Tensor,        # [T, D] bf16
+    weights: torch.Tensor,  # [S, H] fp32 (softmax_scale folded in)
+    start_pos: int,
+    out: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.float32,
+    groups_s: int = 4,
+) -> torch.Tensor:
+    """Query-tiled causal Lightning-Indexer logits ``[S, T]`` without per-head or mask transients."""
+    S, H, D = q.shape
+    T = k.shape[0]
+    assert k.shape[1] == D and weights.shape == (S, H)
+    assert D == triton.next_power_of_2(D), f"index_head_dim must be pow2, got {D}"
+    assert groups_s in (1, 2, 4), groups_s
+
+    if out is None:
+        out = torch.empty((S, T), dtype=out_dtype, device=q.device)
+    if S == 0 or T == 0:
+        return out
+
+    BLOCK_H = triton.next_power_of_2(H)
+    BLOCK_T = 128
+    BLOCK_S = 4 * groups_s
+    grid = (triton.cdiv(S, BLOCK_S), triton.cdiv(T, BLOCK_T))
+    _indexer_logits_tiled_causal_kernel[grid](
+        q, k, weights, out,
+        S, T, int(start_pos),
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1),
+        weights.stride(0), weights.stride(1),
+        out.stride(0), out.stride(1),
+        H=H, D=D,
+        BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T, GROUPS_S=groups_s,
+        num_warps=4, num_stages=2,
+    )
+    return out
+
+
+__all__ = ["indexer_logits", "indexer_decode_logits", "indexer_logits_causal"]

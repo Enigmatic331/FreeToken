@@ -91,8 +91,12 @@ class DetokenizeManager:
         self.decode_map.pop(uid, None)
 
     def detokenize(self, msgs: List[DetokenizeMsg]) -> List[str]:
-        read_ids: List[List[int]] = []
-        surr_ids: List[List[int]] = []
+        """Decode message by message, advancing each request's offsets before its next message.
+
+        A batch can hold two messages for one uid when this worker falls a step behind the
+        scheduler. Decoding the whole batch from the pre-batch offsets made the second message
+        re-read the first one's token and repeat its text (DS b1ab745 fixed the same loop)."""
+        incremental_strs: List[str] = []
         for msg in msgs:
             if msg.uid not in self.decode_map:
                 self.decode_map[msg.uid] = DecodeStatus(
@@ -105,15 +109,9 @@ class DetokenizeManager:
             s = self.decode_map[msg.uid]
             if not (msg.finished and msg.next_token in self.eos_token_ids):
                 s.decoded_ids.append(msg.next_token)
-            read_ids.append(s.decoded_ids[s.surr_offset :])
-            surr_ids.append(s.decoded_ids[s.surr_offset : s.read_offset])
-
-        read_texts = self.tokenizer.batch_decode(read_ids)
-        surr_texts = self.tokenizer.batch_decode(surr_ids)
-
-        incremental_strs: List[str] = []
-        for msg, read_str, surr_str in zip(msgs, read_texts, surr_texts, strict=True):
-            s = self.decode_map[msg.uid]
+            read_str, surr_str = self.tokenizer.batch_decode(
+                [s.decoded_ids[s.surr_offset :], s.decoded_ids[s.surr_offset : s.read_offset]]
+            )
             new_text = read_str[len(surr_str) :]
             # Streaming chunk: update the decode status
             if len(new_text) > 0 and not new_text.endswith("�"):

@@ -6,6 +6,7 @@
 
 #include "../format.h"
 #include "cpu_kernels.h"
+#include "q8k_avx2.h"
 
 namespace freetoken::cpu_moe {
 namespace {
@@ -40,6 +41,9 @@ class GgufFormat final : public MoeFormat {
     std::call_once(tables, ggml_.init);
     gu_ = kernel(static_cast<int>(a.option("gate_up_type")), p.H, "gate_up");
     dn_ = kernel(static_cast<int>(a.option("down_type")), p.I, "down");
+    // C01 (default off, FREETOKEN_CPU_MOE_Q8K_AVX2=1): the byte-identical AVX2 port for q8_K activations only (q8k_avx2.h)
+    c01_maybe_port(ggml_, gu_, p.H, "gate_up");
+    c01_maybe_port(ggml_, dn_, p.I, "down");
     xf_.resize(p.H);
     xq_.resize(static_cast<size_t>(p.max_tokens) * gu_.act_row_bytes);
     gq_.resize(static_cast<size_t>(p.max_tokens) * p.top_k * dn_.act_row_bytes);

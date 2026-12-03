@@ -39,6 +39,19 @@ def _dsa_on(args, num_layers: int) -> bool:
     )
 
 
+def _kv_row_bytes(args) -> int:
+    """Packed MLA row selected once at config construction.
+
+    FP8 covers only c_kv; the rope tail remains bf16 and index keys are a
+    separate bf16 slab. Four fp32 scales cover c_kv in 128-channel groups.
+    """
+    if os.getenv("FREETOKEN_GLM_KV_FP8", "0") != "1":
+        return 0
+    if args.kv_lora_rank % 128:
+        raise ValueError("FREETOKEN_GLM_KV_FP8 needs kv_lora_rank divisible by 128")
+    return args.kv_lora_rank + (args.kv_lora_rank // 128) * 4 + args.qk_rope_head_dim * 2
+
+
 def parse_config(hf_config: Any) -> ModelConfig:
     args = load_args(hf_config)
     # Latent-KV MLA: the paged pool stores a single "head" = ckv (kv_lora_rank) | kpe
@@ -86,6 +99,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
                 head_dim=latent_dim,
                 rotary_config=rotary_config,
                 mla=True,
+                kv_row_bytes=_kv_row_bytes(args),
                 index_head_dim=args.index_head_dim if _dsa_on(args, num_layers) else 0,
                 num_index_layers=(
                     sum(1 for t in args.indexer_types[:num_layers] if t == "full")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import gc
+import os
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List
@@ -87,6 +88,13 @@ def _determine_cuda_graph_bs(
     if cuda_graph_bs is not None:
         return cuda_graph_bs
 
+    raw_bs = os.environ.get("FREETOKEN_CUDA_GRAPH_BS", "").strip()
+    if raw_bs:
+        parsed = sorted({int(x) for x in raw_bs.split(",") if x.strip()})
+        if cuda_graph_max_bs is not None:
+            parsed = [bs for bs in parsed if bs <= cuda_graph_max_bs]
+        return [bs for bs in parsed if bs >= 1]
+
     free_memory_gb = free_memory / (1 << 30)
     if cuda_graph_max_bs is None:
         if free_memory_gb > 80:  # H200
@@ -99,6 +107,29 @@ def _determine_cuda_graph_bs(
 
     candidates = [1, 2, 4] + list(range(8, cuda_graph_max_bs + 1, 8))
     return [bs for bs in candidates if bs <= cuda_graph_max_bs]
+
+
+# IDX-WIDTH R1 (default off): decode graphs captured at narrower indexer widths. Unset or empty means off.
+_WIDTH_ENV = "FREETOKEN_GLM_IDX_WIDTH_BUCKETS"
+_WIDTH_FLOOR = 2048  # GLM index_topk: a bucket below it would change k_sel = min(index_topk, width)
+
+
+def _width_buckets(environ=None) -> tuple[int, ...]:
+    """The registered width buckets, ascending. Every rank reads the same env, so every rank captures the same keys."""
+    raw = (os.environ if environ is None else environ).get(_WIDTH_ENV, "").strip()
+    if not raw:
+        return ()
+    buckets = sorted({int(x) for x in raw.split(",") if x.strip()})
+    for b in buckets:
+        if b < _WIDTH_FLOOR or b % 64:
+            raise ValueError(f"{_WIDTH_ENV}: bucket {b} must be a multiple of 64 and at least {_WIDTH_FLOOR}")
+    return tuple(buckets)
+
+
+def pick_width(buckets: tuple[int, ...], batch: Batch) -> int | None:
+    """The smallest bucket holding every live position of the batch, or None (the full-width graph)."""
+    live = max(r.device_len for r in batch.reqs)
+    return next((b for b in buckets if b >= live), None)
 
 
 def get_free_memory(device: torch.device) -> int:
@@ -158,6 +189,7 @@ class GraphRunner:
         self.mrope = mrope
         self.stream = stream
         self.device = device
+        self.width_buckets = _width_buckets()
         self._capture_graphs(max_seq_len, vocab_size, model)
 
     def _reset_moe_offload_cache(self) -> None:
@@ -165,6 +197,8 @@ class GraphRunner:
             self.moe_offload_cache.reset()
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
+        self._model = model
+        self._piecewise = getattr(model, "piecewise_decode_graph", False)
         # Mark the post-weights "warmup" phase for /health: this stretch (graph capture — or the
         # remaining readiness work when graphs are disabled) moves no bytes, so without this the
         # loader would sit at 100% (last byte bar) until the ready ack. total=0 ⇒ the desktop
@@ -197,37 +231,79 @@ class GraphRunner:
             disable=not get_tp_info().is_primary(),  # disable for non-primary ranks
         )
         pool = None
+        # IDX-WIDTH R1: per bs, the full-width graph first (None, the unchanged key), then each bucket, largest first, on
+        # EVERY rank in the same order (the expert ranks' captured NCCL ops pair with the backbone's per key).
+        widths = (None,) + tuple(reversed(self.width_buckets))
+        self.width_graphs: Dict[tuple, torch.cuda.CUDAGraph] = {}
+        if self.width_buckets:
+            self._check_width_buckets()
+            free_full: Dict[int, int] = {}
         for bs in pbar:
-            free_memory = get_free_memory(self.device)
-            pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
-            pbar.refresh()
-            graph = torch.cuda.CUDAGraph()
-            batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
-            batch.padded_reqs = batch.reqs
-            self.attn_backend.prepare_for_capture(batch)
-            self.buffer.set_batch(batch)
-            # capture on the dummy linear-state slot so GatedDeltaNet gather/scatter
-            # touches scratch (real slot indices are written by copy_from on replay). Hybrid-
-            # radix decouples the GDN slot from table_idx -> use the GDN padding slot.
-            dummy_slot = (self.dummy_req.linear_slot_idx
-                          if self.dummy_req.linear_slot_idx is not None
-                          else self.dummy_req.table_idx)
-            self.buffer.table_idx[:bs].fill_(dummy_slot)
-            with get_global_ctx().forward_batch(batch):
-                self.buffer.logits[:bs] = model.forward()
-                # Keep the offload cache warmed for capture. Resetting here forces
-                # CUDA graph capture to replay cold-cache expert copies.
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
-                    self.buffer.logits[:bs] = model.forward()
-                _upload_graph(graph, self.stream)
-                self._reset_moe_offload_cache()
-            if pool is None:
-                pool = graph.pool()  # reuse cuda graph handle to reduce memory
-            self.graph_map[bs] = graph
+            for width in widths:
+                kw = {} if width is None else {"width": width}
+                free_memory = get_free_memory(self.device)
+                pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
+                pbar.refresh()
+                graph = torch.cuda.CUDAGraph()
+                batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
+                batch.padded_reqs = batch.reqs
+                if self.width_buckets:
+                    self.attn_backend.graph_width = width
+                self.attn_backend.prepare_for_capture(batch)
+                self.buffer.set_batch(batch)
+                # capture on the dummy linear-state slot so GatedDeltaNet gather/scatter
+                # touches scratch (real slot indices are written by copy_from on replay). Hybrid-
+                # radix decouples the GDN slot from table_idx -> use the GDN padding slot.
+                dummy_slot = (self.dummy_req.linear_slot_idx
+                              if self.dummy_req.linear_slot_idx is not None
+                              else self.dummy_req.table_idx)
+                self.buffer.table_idx[:bs].fill_(dummy_slot)
+                with get_global_ctx().forward_batch(batch):
+                    if self._piecewise:
+                        # the model captures its own collective-free block; collectives stay eager
+                        stage = model.stage_graph
+                        stage.begin("warmup", bs, **kw)
+                        model.forward()
+                        stage.begin("capture", bs, (graph, pool, self.stream), **kw)
+                        model.forward()
+                        stage.end()
+                    else:
+                        self.buffer.logits[:bs] = model.forward()
+                        # Keep the offload cache warmed for capture. Resetting here forces
+                        # CUDA graph capture to replay cold-cache expert copies.
+                        with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                            self.buffer.logits[:bs] = model.forward()
+                    _upload_graph(graph, self.stream)
+                    self._reset_moe_offload_cache()
+                if pool is None:
+                    pool = graph.pool()  # reuse cuda graph handle to reduce memory
+                if width is None:
+                    self.graph_map[bs] = graph
+                    if self.width_buckets:
+                        free_full[bs] = get_free_memory(self.device)
+                else:
+                    self.width_graphs[(bs, width)] = graph
 
         self._reset_moe_offload_cache()
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
+        if self.width_buckets:
+            self.attn_backend.graph_width = None
+            # every rank (not only rank 0): the bucket graphs' own device cost, in bytes, for the VRAM gate
+            logger.info(
+                f"IDX-WIDTH R1 rank={get_tp_info().rank}: buckets {list(self.width_buckets)}, graphs "
+                f"{sorted(self.width_graphs)}; free bytes after the full-width graphs {free_full}, after the bucket "
+                f"graphs {free_memory}"
+            )
+
+    def _check_width_buckets(self) -> None:
+        width = get_global_ctx().page_table.shape[1]
+        topk = getattr(self.attn_backend, "index_topk", None)
+        for b in self.width_buckets:
+            if b >= width:
+                raise ValueError(f"IDX-WIDTH bucket {b} is not below the page-table width {width}")
+            if topk is not None and b < topk:
+                raise ValueError(f"IDX-WIDTH bucket {b} is below index_topk {topk}")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         return batch.is_decode and batch.size <= self.max_graph_bs
@@ -235,8 +311,23 @@ class GraphRunner:
     def replay(self, batch: Batch) -> torch.Tensor:
         assert self.can_use_cuda_graph(batch)
         self.buffer.copy_from(batch)
-        g = self.graph_map[batch.padded_size]
+        kw = {}
+        if self.width_buckets:
+            # the key pad_batch picked on every rank from the same replicated request state
+            width = batch.graph_width
+            kw = {} if width is None else {"width": width}
+            g = self.graph_map[batch.padded_size] if width is None else self.width_graphs[(batch.padded_size, width)]
+            self.attn_backend.graph_width = width
+        else:
+            g = self.graph_map[batch.padded_size]
         self.attn_backend.prepare_for_replay(batch)
+        if self._piecewise:
+            stage = self._model.stage_graph
+            stage.begin("replay", batch.padded_size, **kw)
+            try:
+                return self._model.forward()[: batch.size]
+            finally:
+                stage.end()
         g.replay()
         return self.buffer.logits[: batch.size]
 
@@ -247,6 +338,9 @@ class GraphRunner:
             else batch.size
         )
         batch.padded_reqs = batch.reqs + [self.dummy_req] * (padded_size - batch.size)
+        if self.width_buckets and self.can_use_cuda_graph(batch):
+            # first in _prepare_batch, before prepare_metadata: the same device_len the attention's kv_len_cpu reads
+            batch.graph_width = pick_width(self.width_buckets, batch)
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang
     def destroy_cuda_graphs(self) -> None:
@@ -256,5 +350,8 @@ class GraphRunner:
         # free-before-alloc cannot reclaim this GPU memory. empty_cache() is left to the
         # caller / next capture (GraphRunner._capture_graphs already runs it).
         self.graph_map = {}
+        self.width_graphs = {}
         self.buffer = None
+        if getattr(self, "_piecewise", False):
+            self._model.stage_graph.reset()
         gc.collect()

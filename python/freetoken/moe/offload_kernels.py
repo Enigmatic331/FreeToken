@@ -150,6 +150,9 @@ def _ensure_experts_hybrid_gpu(
         cache.num_indices,
         cache.num_missing_full,
         cache.expert_recency,
+        cache.expert_miss_recency,
+        cache.expert_layer_step,
+        cache.hybrid_admit_window,
         weights,
         routes.cpu_ids,
         routes.gpu_w,
@@ -165,6 +168,7 @@ def _ensure_experts_hybrid_gpu(
         BY_RECENCY=_HYBRID_FETCH_BY_RECENCY,
         CLAMP=clamp,
         STATS=cache.collect_stats,
+        ASYNC=cache.hybrid_async,
         num_warps=num_warps,
     )
 
@@ -281,6 +285,9 @@ def _ensure_experts_hybrid_kernel(
     num_indices_ptr,
     num_missing_full_ptr,
     expert_recency_ptr,
+    expert_miss_recency_ptr,
+    expert_layer_step_ptr,
+    hybrid_admit_window_ptr,
     weights_ptr,
     cpu_ids_ptr,
     gpu_w_ptr,
@@ -297,6 +304,7 @@ def _ensure_experts_hybrid_kernel(
     BY_RECENCY: tl.constexpr,
     CLAMP: tl.constexpr,
     STATS: tl.constexpr,
+    ASYNC: tl.constexpr = False,
 ):
     """Capped-fetch timestamp-LRU (hybrid backend).
 
@@ -313,9 +321,16 @@ def _ensure_experts_hybrid_kernel(
     most-recently active before this step (LRU on the expert, via ``expert_recency``),
     breaking ties toward the lower expert id -- this prioritizes *recurring* misses for
     caching, lowering the steady miss rate. Otherwise the lowest expert ids are fetched
-    (``missing_rank``), the original routing-blind heuristic."""
+    (``missing_rank``), the original routing-blind heuristic.
+
+    ``ASYNC`` admits the capped misses without computing them on the GPU this step: every
+    miss is a CPU route, and the admitted rows are copied on a side stream that the next
+    step waits for (``OffloadMoeCache.copy_missing_async``). With ``CLAMP`` pool slot 0 is
+    never a victim, because CPU routes read it at weight 0 while that copy may be landing."""
     step = tl.load(step_ptr) + 1
     tl.store(step_ptr, step)
+    layer_step = tl.load(expert_layer_step_ptr + layer_id) + 1
+    tl.store(expert_layer_step_ptr + layer_id, layer_step)
     base = layer_id * num_experts
 
     # ---- Phase 1: active + missing over experts ----
@@ -329,20 +344,38 @@ def _ensure_experts_hybrid_kernel(
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
     num_missing = tl.sum(is_missing.to(tl.int32))
+    admit_window = tl.load(hybrid_admit_window_ptr)
+    last_miss = tl.load(expert_miss_recency_ptr + base + off_e, mask=e_mask, other=-1)
+    is_repeat_miss = (
+        is_missing
+        & (last_miss >= 0)
+        & ((layer_step - last_miss) <= admit_window)
+    )
+    is_fetch_candidate = tl.where(admit_window > 0, is_repeat_miss, is_missing)
+    num_fetch_candidates = tl.sum(is_fetch_candidate.to(tl.int32))
     # Cap the fetches; the overflow misses are computed on the CPU (left non-resident).
     if fetch_frac_q16 > 0:
         # Bandwidth-matched split (fetch_frac = pcie_bw / cpu_bw): fetch time scales with
         # F * (1 - frac), CPU time with (M - F) * frac; they balance at F = frac * M. Pick
         # the integer neighbor that minimizes the slower (max) side of the overlap.
-        lo = (num_missing * fetch_frac_q16) >> 16
-        cost_lo = tl.maximum(lo * ((1 << 16) - fetch_frac_q16), (num_missing - lo) * fetch_frac_q16)
+        lo = (num_fetch_candidates * fetch_frac_q16) >> 16
+        cost_lo = tl.maximum(
+            lo * ((1 << 16) - fetch_frac_q16),
+            (num_fetch_candidates - lo) * fetch_frac_q16,
+        )
         cost_hi = tl.maximum(
-            (lo + 1) * ((1 << 16) - fetch_frac_q16), (num_missing - lo - 1) * fetch_frac_q16
+            (lo + 1) * ((1 << 16) - fetch_frac_q16),
+            (num_fetch_candidates - lo - 1) * fetch_frac_q16,
         )
         max_fetch = tl.where(cost_lo <= cost_hi, lo, lo + 1)
     is_hit = is_active & (slot >= 0)
     # a pool smaller than num_experts may hold fewer free slots than misses
-    num_fetch = tl.minimum(tl.minimum(num_missing, max_fetch), cache_size - tl.sum(is_hit.to(tl.int32)))
+    num_fetch = tl.minimum(
+        tl.minimum(num_fetch_candidates, max_fetch),
+        cache_size - tl.sum(is_hit.to(tl.int32)),
+    )
+    if ASYNC and CLAMP:
+        num_fetch = tl.maximum(tl.minimum(num_fetch, cache_size - 1 - tl.sum(is_hit.to(tl.int32))), 0)
     tl.store(num_missing_full_ptr, num_missing.to(tl.int64))
     tl.store(num_indices_ptr, num_fetch.to(tl.int64))
     tl.store(usage_ptr + slot, step, mask=is_hit)
@@ -353,10 +386,12 @@ def _ensure_experts_hybrid_kernel(
     if BY_RECENCY:
         rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
         score = tl.where(
-            is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
+            is_fetch_candidate,
+            rec * num_experts + (num_experts - 1 - off_e),
+            -1152921504606846976,
         ).to(tl.int64)
     else:
-        missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
+        missing_rank = tl.cumsum(is_fetch_candidate.to(tl.int32)) - 1
 
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:
@@ -367,8 +402,10 @@ def _ensure_experts_hybrid_kernel(
         owner_active = c_mask & False
         for i in tl.range(num_active):
             ei = tl.load(expert_ids_ptr + i)
-            owner_active = owner_active | (oid == base + ei)
+            owner_active = owner_active | ((oid == base + ei) & (ei >= 0))
         u = tl.where(owner_active | (~c_mask), 9223372036854775807, u)
+        if ASYNC and CLAMP:
+            u = tl.where(off_c == 0, 9223372036854775807, u)
         for i in tl.range(num_fetch):
             victim = tl.argmin(u, axis=0).to(tl.int32)
             old_id = tl.sum(tl.where(off_c == victim, oid, 0))
@@ -378,7 +415,7 @@ def _ensure_experts_hybrid_kernel(
                 e = tl.argmax(score, axis=0).to(tl.int32)
                 score = tl.where(off_e == e, -1152921504606846976, score)
             else:
-                e = tl.sum(tl.where((missing_rank == i) & is_missing, off_e, 0))
+                e = tl.sum(tl.where((missing_rank == i) & is_fetch_candidate, off_e, 0))
             tl.store(id_of_slot_ptr + victim, base + e)
             tl.store(slot_for_id_ptr + base + e, victim)
             tl.store(usage_ptr + victim, step)
@@ -389,8 +426,12 @@ def _ensure_experts_hybrid_kernel(
     # ---- Phase 3: rewrite expert_ids -> slot id (hit/fetched) or -1 (overflow -> CPU) ----
     for i in tl.range(num_active):
         e = tl.load(expert_ids_ptr + i)
-        s = tl.load(slot_for_id_ptr + base + e)
+        # -1 is a route served elsewhere (a static expert rank): no slot, no CPU work, weight 0
+        s = tl.load(slot_for_id_ptr + base + e, mask=e >= 0, other=-1)
         on_gpu = s >= 0
+        if ASYNC:
+            on_gpu = on_gpu & (tl.sum(tl.where((off_e == e) & is_missing, 1, 0)) == 0)
+            s = tl.where(on_gpu, s, -1)
         tl.store(cpu_ids_ptr + i, tl.where(on_gpu, -1, e))
         tl.store(gpu_w_ptr + i, tl.where(on_gpu, tl.load(weights_ptr + i), 0.0))
         if CLAMP:
@@ -415,6 +456,9 @@ def _ensure_experts_hybrid_kernel(
     if BY_RECENCY:
         step_vec = tl.zeros((BLOCK_E,), dtype=tl.int64) + step
         tl.store(expert_recency_ptr + base + off_e, step_vec, mask=is_active & e_mask)
+    if admit_window > 0:
+        step_vec = tl.zeros((BLOCK_E,), dtype=tl.int64) + layer_step
+        tl.store(expert_miss_recency_ptr + base + off_e, step_vec, mask=is_missing)
 
 
 @triton.jit(do_not_specialize=["threshold"])

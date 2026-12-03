@@ -10,11 +10,18 @@ added. The only GLM-5.2 difference from glm4_moe is the shared expert is bf16
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
 import torch.nn.functional as F
-from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
+from freetoken.layers import (
+    BaseOP,
+    LinearReplicated,
+    PipelineOffloadMoELayer,
+    make_moe_layer,
+)
+from freetoken.core import get_global_ctx
 
 from .mlp import GlmDsaGatedMLP
 
@@ -22,6 +29,9 @@ if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 TopK = Tuple[torch.Tensor, torch.Tensor]
+_SHARED_OVERLAP = os.environ.get("FREETOKEN_GLM_SHARED_OVERLAP", "0") == "1"
+_ROUTER_FP32 = os.environ.get("FREETOKEN_GLM_ROUTER_FP32", "0") == "1"
+_FUSED_ROUTER = os.environ.get("FREETOKEN_GLM_ROUTER_FUSED", "0") == "1"
 
 
 class GlmMoeDsaSparseBlock(BaseOP):
@@ -40,12 +50,25 @@ class GlmMoeDsaSparseBlock(BaseOP):
 
         # The offload cache indexes experts by *MoE* layer (global layer minus
         # first_k_dense_replace), matching how the loader packs the expert banks.
+        from .execution import glm_pipeline_plan
+
+        plan = glm_pipeline_plan(config.num_layers, config.glm_dsa_args.indexer_types)
+        cache_layer_id = (
+            plan.moe_index(layer_id, config.first_k_dense_replace)
+            if plan.enabled
+            else layer_id - config.first_k_dense_replace
+        )
+        self.global_moe_layer = layer_id - config.first_k_dense_replace
+        from .expert_parallel import get_expert_parallel
+
+        self._expert_parallel = get_expert_parallel()
         self.experts = make_moe_layer(
             config,
-            layer_id=layer_id - config.first_k_dense_replace,
+            layer_id=cache_layer_id,
             renormalize=config.norm_topk_prob,
             quant_config=config.quant,
             prefix=f"{prefix}.experts",
+            offload_cls=PipelineOffloadMoELayer if plan.enabled else None,
         )
         self.shared_experts = GlmDsaGatedMLP(
             config.hidden_size,
@@ -66,27 +89,104 @@ class GlmMoeDsaSparseBlock(BaseOP):
 
     def _route(self, hidden_states: torch.Tensor) -> TopK:
         # HF computes the router logits in fp32; the gate is tiny so we match it exactly.
-        logits = F.linear(hidden_states.float(), self.gate.weight.float())
+        gate = self.gate.weight
+        bias = self.e_score_correction_bias
+        logits = F.linear(
+            hidden_states.float(), gate if gate.dtype == torch.float32 else gate.float()
+        )
         scores = logits.sigmoid()
-        scores_for_choice = scores + self.e_score_correction_bias.float()
-        if self.n_group > 1:
-            scores_for_choice = self._group_limited(scores_for_choice)
-        _, topk_ids = torch.topk(scores_for_choice, self.top_k, dim=-1)
-        topk_weights = scores.gather(-1, topk_ids)
+        bias_fp32 = bias if bias.dtype == torch.float32 else bias.float()
+        if _FUSED_ROUTER and scores.is_cuda and self.n_group > 1:
+            # Fuse selection only.  The Triton selector is bit-exact for the
+            # chosen expert ids; retain Torch's gather/normalise/scale tail so
+            # enabling the fast path cannot perturb routed weights.
+            from freetoken.kernel.triton.glm_router import glm_grouped_topk_ids
+
+            topk_ids = glm_grouped_topk_ids(
+                scores,
+                bias_fp32,
+                self.top_k,
+                self.n_group,
+                self.topk_group,
+            )
+        else:
+            scores_for_choice = scores + bias_fp32
+            if self.n_group > 1:
+                scores_for_choice = self._group_limited(scores_for_choice)
+            _, topk_ids = torch.topk(scores_for_choice, self.top_k, dim=-1)
+        # Triton returns compact int32 ids; Torch gather requires int64 indices.
+        topk_weights = scores.gather(-1, topk_ids.long())
         if self.norm_topk_prob:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
         topk_weights = topk_weights * self.routed_scaling_factor
         return topk_weights.to(torch.float32).contiguous(), topk_ids.to(torch.int32).contiguous()
 
+    def prepare_for_runtime(self) -> None:
+        if not _ROUTER_FP32:
+            return
+        # Convert the already-loaded bf16 values once. This removes two decode-time
+        # casts without changing the values used by the existing fp32 router.
+        self.gate.weight = self.gate.weight.float()
+        self.e_score_correction_bias = self.e_score_correction_bias.float()
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         topk_weights, topk_ids = self._route(hidden_states)
-        # Routed kernels may overwrite hidden_states; shared experts need the original input.
-        shared = self.shared_experts.forward(hidden_states)
-        out = self.experts.routed_forward(hidden_states, topk_weights, topk_ids)
-        out = out + shared
+        overlap_shared = (
+            _SHARED_OVERLAP
+            and not get_global_ctx().batch.is_prefill
+            and getattr(self.experts, "decode_target", None) == "hybrid"
+        )
+        shared = None if overlap_shared else self.shared_experts.forward(hidden_states)
+        shared_forward = self.shared_experts.forward if overlap_shared else None
+        if self._expert_parallel is None:
+            routed = self.experts.routed_forward(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                overlap=shared_forward,
+            )
+            if overlap_shared:
+                out, shared = routed
+            else:
+                out = routed
+            out = out + shared
+        else:
+            out, _, _ = self._expert_parallel.authority_forward(
+                self.global_moe_layer,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                self.experts.routed_forward,
+                shared,
+                overlap=shared_forward,
+            )
         return out.view(num_tokens, hidden_dim)
+
+    def routed_with_shared(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared: torch.Tensor,
+    ) -> torch.Tensor:
+        """Long-prefill entry after blockwise routing/shared-expert computation."""
+        if self._expert_parallel is None:
+            routed = self.experts.routed_forward(
+                hidden_states, topk_weights, topk_ids
+            )
+            routed.add_(shared)
+        else:
+            routed, _, _ = self._expert_parallel.authority_forward(
+                self.global_moe_layer,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                self.experts.routed_forward,
+                shared,
+            )
+        return routed
 
 
 __all__ = ["GlmMoeDsaSparseBlock"]

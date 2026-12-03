@@ -208,6 +208,16 @@ class Context:
         finally:
             self._batch = None
 
+    @contextmanager
+    def swap_batch(self, batch: Batch):
+        """Run part of the active forward against another batch view (prefill sub-blocks)."""
+        assert self._batch is not None, "swap_batch needs an active forward_batch"
+        prev, self._batch = self._batch, batch
+        try:
+            yield
+        finally:
+            self._batch = prev
+
 
 _GLOBAL_CTX: Context | None = None
 

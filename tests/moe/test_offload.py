@@ -497,6 +497,7 @@ def test_graph_capture_reuses_warm_offload_cache_before_capture(monkeypatch):
     monkeypatch.setattr("torch.cuda.empty_cache", lambda: None)
     monkeypatch.setattr("torch.cuda.reset_peak_memory_stats", lambda device=None: None)
     monkeypatch.setattr("freetoken.engine.graph.get_free_memory", lambda device: 1024)
+    monkeypatch.setattr("freetoken.engine.graph._upload_graph", lambda graph, stream: None)  # FakeGraph has no exec
 
     dummy_req = Req(
         input_ids=torch.tensor([0], dtype=torch.int32),
@@ -637,6 +638,56 @@ def test_offload_cache_rebuild_resizes_and_preserves_sources():
     assert cache.usage.shape == (10,)
     assert torch.all(cache.slot_for_id == -1)
     assert torch.all(cache.id_of_slot == -1)
+
+
+def test_decode_copy_stats_weights_each_layers_misses_by_its_bank_rows():
+    """Logical copy bytes come from the miss plan, not sampled PCIe rates."""
+    from flashlib.kernels.slot_cache import Stat
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    cache = OffloadMoeCache(
+        num_layers=2,
+        num_experts=4,
+        cache_size=8,
+        device=torch.device("cpu"),
+        pool_of_layer=[0, 1],
+        pool_sizes=[4, 4],
+    )
+    # Two banks, 48 bytes/expert on layer 0 and 96 bytes/expert on layer 1.
+    cache.set_bank_sources({
+        "gate_up": [torch.empty(4, 2, 4), torch.empty(4, 4, 4)],
+        "down": [torch.empty(4, 1, 4), torch.empty(4, 2, 4)],
+    })
+    cache.lru_stats[0, Stat.MISS] = 3
+    cache.lru_stats[1, Stat.MISS] = 5
+    cache.lru_stats[:, Stat.CALLS] = 2
+
+    assert cache.decode_copy_stats() == {
+        "steps": 2,
+        "rows": 8,
+        "bytes": 3 * 48 + 5 * 96,
+        "bytes_per_step": (3 * 48 + 5 * 96) / 2,
+    }
+
+
+def test_decode_copy_stats_rejects_unequal_layer_call_counts():
+    from flashlib.kernels.slot_cache import Stat
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    cache = OffloadMoeCache(
+        num_layers=2,
+        num_experts=4,
+        cache_size=8,
+        device=torch.device("cpu"),
+    )
+    cache.set_bank_sources({
+        "gate_up": [torch.empty(4, 2, 4), torch.empty(4, 2, 4)],
+        "down": [torch.empty(4, 1, 4), torch.empty(4, 1, 4)],
+    })
+    cache.lru_stats[:, Stat.CALLS] = torch.tensor([2, 1])
+
+    with pytest.raises(RuntimeError, match="unequal decode call counts"):
+        cache.decode_copy_stats()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -920,6 +971,336 @@ def test_slot_pools_keep_each_layer_in_its_own_slots(target):
     assert [v[0].shape[0] for v in map(cache.pool_bank_views, range(L))] == [8, 8, 24]
 
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sparse_prefill_stages_only_routed_experts_and_keeps_other_slots():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    torch.manual_seed(0)
+    L, E, sizes = 3, 16, [5, 7, 20]
+    sources = {
+        "gate_up": [torch.randn(E, 64, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, 32, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+    }
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=sum(sizes), device=torch.device("cuda"),
+        pool_of_layer=[0, 1, 2], pool_sizes=sizes,
+    )
+    cache.set_bank_sources(sources)
+    assert cache.sparse_prefill
+    for layer in range(L):
+        slots = torch.arange(min(sizes[layer], 4), dtype=torch.int32, device="cuda")
+        cache.ensure_experts(layer, slots)
+        cache.copy_missing()
+    before = cache.slot_for_id.cpu().clone()
+
+    routed = torch.tensor([[9, 2], [2, 13]], dtype=torch.int32, device="cuda")  # 3 distinct experts
+    rows = cache.materialize_routed(1, routed)
+    cache.copy_missing()
+    assert rows.tolist() == [[1, 0], [0, 2]]  # packed ascending: 2 -> 0, 9 -> 1, 13 -> 2
+    for (src, _), view in zip(cache.banks, cache.stage_views(1, 0)):
+        assert torch.equal(view[:3].cpu(), src[1][[2, 9, 13]])
+
+    # rows [0, 3) overlap only the first 3 slots of pool 0; every other cached slot survives
+    after = cache.slot_for_id.cpu()
+    assert (after[0][before[0] >= 0] >= 0).sum() == (before[0][before[0] >= 0] >= 3).sum()
+    assert torch.equal(after[1:], before[1:])
+    for layer in range(L):
+        for e, s in enumerate(after[layer].tolist()):
+            if s >= 0:
+                for (src, _), view in zip(cache.banks, cache.pool_bank_views(layer)):
+                    assert torch.equal(view[s].cpu(), src[layer][e])
+
+    # the end-of-prefill zeroing clears only the rows the sparse stage wrote
+    cache.release_prefill_layer(L - 1)
+    for (src, _), view in zip(cache.banks, cache.stage_views(1, 0)):
+        assert not view[:3].cpu().any()
+    for layer in range(L):
+        for e, s in enumerate(after[layer].tolist()):
+            if s >= 0:
+                for (src, _), view in zip(cache.banks, cache.pool_bank_views(layer)):
+                    assert torch.equal(view[s].cpu(), src[layer][e])
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sparse_prefill_promotes_most_routed_experts_past_the_staging_area():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    torch.manual_seed(0)
+    L, E, sizes = 3, 16, [5, 7, 30]
+    sources = {
+        "gate_up": [torch.randn(E, 64, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, 32, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+    }
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=sum(sizes), device=torch.device("cuda"),
+        pool_of_layer=[0, 1, 2], pool_sizes=sizes,
+    )
+    cache.set_bank_sources(sources)
+    cache.prefill_promote = 2
+    stable = cache._pool_stable_from[2]
+    assert stable < sizes[2]
+
+    # 13 is routed 3 times, 2 and 9 twice each: promote 13, then 2 (the tie goes to the lower id)
+    routed = torch.tensor([[13, 2], [13, 9], [13, 2], [9, 5]], dtype=torch.int32, device="cuda")
+    cache.materialize_routed(2, routed)
+    cache.copy_missing()
+    assert cache.promote_staged(2) == 2
+    first = cache.slot_for_id.cpu().clone()
+    resident = {e: s for e, s in enumerate(first[2].tolist()) if s >= 0}
+    assert set(resident) == {13, 2} and all(s >= stable for s in resident.values())
+    id_of_slot, _ = cache.pool_state(2)
+    for e, s in resident.items():
+        assert int(id_of_slot[s]) == 2 * E + e
+        for (src, _), view in zip(cache.banks, cache.pool_bank_views(2)):
+            assert torch.equal(view[s].cpu(), src[2][e])
+
+    # another layer's staging and the end-of-prefill zeroing leave the promoted slots intact
+    cache.materialize_routed(0, routed)
+    cache.copy_missing()
+    cache.release_prefill_layer(L - 1)
+    assert torch.equal(cache.slot_for_id[2].cpu(), first[2])
+    for e, s in resident.items():
+        for (src, _), view in zip(cache.banks, cache.pool_bank_views(2)):
+            assert torch.equal(view[s].cpu(), src[2][e])
+
+    # residents are skipped: the next promotion adds 9 and 5
+    cache.materialize_routed(2, routed)
+    cache.copy_missing()
+    assert cache.promote_staged(2) == 2
+    assert {e for e, s in enumerate(cache.slot_for_id[2].tolist()) if s >= 0} == {13, 2, 9, 5}
+
+    cache.prefill_promote = 0
+    cache.materialize_routed(2, routed)
+    cache.copy_missing()
+    assert cache.promote_staged(2) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hybrid_async_admission_routes_every_miss_to_cpu_and_lands_copies():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    torch.manual_seed(0)
+    L, E, top_k, sizes = 2, 16, 8, [9, 12]
+    sources = {
+        "gate_up": [torch.randn(E, 64, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, 32, 32, dtype=torch.bfloat16).pin_memory() for _ in range(L)],
+    }
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=sum(sizes), device=torch.device("cuda"),
+        decode_target="hybrid", hybrid_max_fetch=3, hybrid_async=True, pool_of_layer=[0, 1], pool_sizes=sizes,
+    )
+    cache.set_bank_sources(sources)
+    slot0_owner = [None] * L
+    for step in range(40):
+        cache.drain_async_copies()  # the model's end-of-forward join
+        for layer in range(L):
+            resident_before = cache.slot_for_id[layer].cpu().clone()
+            experts = torch.randperm(E)[:top_k].to(torch.int32)
+            ids = experts.view(1, top_k).cuda()
+            routes = cache.ensure_experts_hybrid(layer, ids, torch.rand(1, top_k, device="cuda"), clamp=True)
+            cache.copy_missing_async(layer)
+            slots, cpu_ids, gpu_w = routes.gpu_slots.cpu()[0], routes.cpu_ids.cpu()[0], routes.gpu_w.cpu()[0]
+            for e, s, c, w in zip(experts.tolist(), slots.tolist(), cpu_ids.tolist(), gpu_w.tolist()):
+                if resident_before[e] >= 0:  # resident before this step: a GPU route on its slot
+                    assert c == -1 and s == resident_before[e] and w > 0
+                else:  # a miss, admitted or not, is a CPU route reading slot 0 at weight 0
+                    assert c == e and s == 0 and w == 0.0
+            owner = int(cache.id_of_slot[cache.pool_bases[layer]].item())
+            if slot0_owner[layer] is None and owner >= 0:
+                slot0_owner[layer] = owner
+            if slot0_owner[layer] is not None:
+                assert owner == slot0_owner[layer], "slot 0 must never be an async victim"
+    cache.drain_async_copies()
+    torch.cuda.synchronize()
+    for layer in range(L):
+        for e, s in enumerate(cache.slot_for_id[layer].tolist()):
+            if s >= 0:
+                for (src, _), view in zip(cache.banks, cache.pool_bank_views(layer)):
+                    assert torch.equal(view[s].cpu(), src[layer][e])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hybrid_async_second_miss_admission_uses_per_layer_token_window(monkeypatch):
+    """The first miss stays CPU-only; a timely repeat is admitted asynchronously.
+
+    The window is measured independently for each layer.  This matters in the
+    full model, where the shared cache's general LRU clock advances once per MoE
+    layer and would otherwise make a 16-token window expire within one token.
+    """
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    torch.manual_seed(0)
+    layers, experts = 2, 8
+    sources = {
+        "gate_up": [
+            torch.randn(experts, 64, 32, dtype=torch.bfloat16).pin_memory()
+            for _ in range(layers)
+        ],
+        "down": [
+            torch.randn(experts, 32, 32, dtype=torch.bfloat16).pin_memory()
+            for _ in range(layers)
+        ],
+    }
+    cache = OffloadMoeCache(
+        num_layers=layers,
+        num_experts=experts,
+        cache_size=2 * experts,
+        device=torch.device("cuda"),
+        decode_target="hybrid",
+        hybrid_max_fetch=1,
+        hybrid_async=True,
+        pool_of_layer=[0, 1],
+        pool_sizes=[experts, experts],
+    )
+    cache.set_bank_sources(sources)
+    cache.hybrid_admit_window.fill_(16)
+
+    def route(layer, expert):
+        ids = torch.tensor([[expert]], dtype=torch.int32, device="cuda")
+        weights = torch.ones((1, 1), dtype=torch.float32, device="cuda")
+        routed = cache.ensure_experts_hybrid(layer, ids, weights, clamp=True)
+        num_admitted = int(cache.num_indices.item())
+        cpu_id = int(routed.cpu_ids.item())
+        gpu_weight = float(routed.gpu_w.item())
+        cache.copy_missing_async(layer)
+        cache.drain_async_copies()
+        torch.cuda.synchronize()
+        return num_admitted, cpu_id, gpu_weight
+
+    # First sighting: compute on CPU and do not spend admission bandwidth.
+    assert route(0, 3) == (0, 3, 0.0)
+    assert int(cache.slot_for_id[0, 3]) == -1
+    # Timely repeat: still CPU for this step, but the side copy lands for the next.
+    assert route(0, 3) == (1, 3, 0.0)
+    assert int(cache.slot_for_id[0, 3]) >= 0
+    # Once resident, the following route is a real GPU hit.
+    admitted, cpu_id, gpu_weight = route(0, 3)
+    assert admitted == 0 and cpu_id == -1 and gpu_weight == 1.0
+
+    cache.reset()
+    assert route(0, 5) == (0, 5, 0.0)
+    # Advance layer 0's own token clock beyond the 16-token window using a
+    # different expert.  Calls on layer 1 do not affect layer 0's clock.
+    assert route(0, 6) == (0, 6, 0.0)
+    assert route(0, 6) == (1, 6, 0.0)
+    for _ in range(15):
+        route(0, 6)
+        route(1, 2)
+    # Expert 5's stale repeat is a new first miss, not an admission.
+    assert route(0, 5) == (0, 5, 0.0)
+
+    cache.reset()
+    # Reset clears both the repeat history and the per-layer clocks.
+    assert not cache.expert_layer_step.any()
+    assert not (cache.expert_miss_recency >= 0).any()
+
+    # The device scalar is read by the already-compiled kernel at replay time:
+    # zero restores first-miss admission, then a live change re-enables the
+    # second-miss policy without rebuilding the cache or server.
+    cache.hybrid_admit_window.zero_()
+    assert route(0, 7) == (1, 7, 0.0)
+    cache.reset()
+    cache.hybrid_admit_window.fill_(4)
+    assert route(0, 7) == (0, 7, 0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_idle_window_admission_matches_inline_async_copies():
+    """Idle-window plans must match inline copies and be consumed exactly once."""
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    torch.manual_seed(0)
+    layers, experts, top_k = 3, 16, 8
+    sizes, pool_of_layer = [10, 12], [0, 1, 0]
+    sources = {
+        "gate_up": [
+            torch.randn(experts, 64, 32, dtype=torch.bfloat16).pin_memory()
+            for _ in range(layers)
+        ],
+        "down": [
+            torch.randn(experts, 32, 32, dtype=torch.bfloat16).pin_memory()
+            for _ in range(layers)
+        ],
+    }
+
+    def make(idle):
+        cache = OffloadMoeCache(
+            num_layers=layers,
+            num_experts=experts,
+            cache_size=sum(sizes),
+            device=torch.device("cuda"),
+            decode_target="hybrid",
+            hybrid_max_fetch=2,
+            hybrid_async=True,
+            pool_of_layer=pool_of_layer,
+            pool_sizes=sizes,
+        )
+        cache.set_bank_sources(sources)
+        cache.hybrid_async_idle = idle
+        return cache
+
+    inline, idle = make(False), make(True)
+    for step in range(30):
+        inline.drain_async_copies()
+        idle.drain_async_copies()
+        for layer in range(layers):
+            route_ids = torch.randperm(experts)[:top_k].to(torch.int32).view(1, top_k)
+            weights = torch.rand(1, top_k)
+            routes = []
+            for cache in (inline, idle):
+                routed = cache.ensure_experts_hybrid(
+                    layer, route_ids.cuda(), weights.cuda(), clamp=True
+                )
+                if cache is inline:
+                    cache.copy_missing_async(layer)
+                else:
+                    cache.snapshot_admission(layer)
+                routes.append([tensor.cpu() for tensor in routed])
+            for actual, expected in zip(*routes):
+                assert torch.equal(actual, expected), f"step {step} layer {layer}"
+            slots, cpu_ids = routes[1][0][0], routes[1][2][0]
+            for expert, slot, cpu_id in zip(
+                route_ids[0].tolist(), slots.tolist(), cpu_ids.tolist()
+            ):
+                if cpu_id == -1:
+                    for (source, _), view in zip(
+                        idle.banks, idle.pool_bank_views(layer)
+                    ):
+                        assert torch.equal(view[slot].cpu(), source[layer][expert])
+        assert torch.equal(inline.slot_for_id.cpu(), idle.slot_for_id.cpu())
+        with torch.cuda.stream(idle._async_stream):
+            torch.cuda._sleep(2_000_000)
+        idle.launch_idle_admissions()
+    for cache in (inline, idle):
+        cache.drain_async_copies()
+    torch.cuda.synchronize()
+    assert all(
+        int(plan[2]) == 0 for plan in idle._async_plans if plan is not None
+    )
+    for layer in range(layers):
+        for actual, expected in zip(
+            inline.pool_bank_views(layer), idle.pool_bank_views(layer)
+        ):
+            assert torch.equal(actual.cpu(), expected.cpu())
+    for layer in range(layers):
+        for view in idle.pool_bank_views(layer):
+            view.zero_()
+    idle.launch_idle_admissions()
+    idle.drain_async_copies()
+    assert all(
+        not bool(view.any())
+        for layer in range(layers)
+        for view in idle.pool_bank_views(layer)
+    )
+
+
 def _make_split_cache(num_layers=2, locked=(1,), prefill_overlap=False, device="cpu"):
     """A [gate_up, down] bf16 cache with the given layers LOCKED (rest pinned)."""
     from freetoken.moe.host_banks import HostResidency
@@ -1111,3 +1492,170 @@ def test_lock_failure_downgrades_echoed_residency(monkeypatch):
         with hb.PinPipeline() as pins:
             pins(1, {"gate_up": hb.HostBank((4,), torch.uint8)})
     assert plan2.actual == {1: hb.HostResidency.PAGEABLE.value}
+
+
+def _diag_cache(num_layers: int = 3):
+    import types
+    from types import SimpleNamespace
+
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    cache = SimpleNamespace(
+        num_layers=num_layers, device=torch.device("cpu"), pool_sizes=[4] * num_layers,
+        pool_of_layer=list(range(num_layers)), route_trace=None, route_trace_pos=0,
+        hybrid_max_fetch=1, hybrid_fetch_fraction=[0.25] * num_layers, hybrid_async=False,
+        hybrid_admit_window=torch.zeros((), dtype=torch.int64), hybrid_async_idle_blocks=0,
+    )
+    cache.drained = 0
+    cache.drain_async_copies = lambda: setattr(cache, "drained", cache.drained + 1)
+    cache.trace_routes = types.MethodType(OffloadMoeCache.trace_routes, cache)
+    return cache
+
+
+def test_route_trace_records_decode_routes_and_prefill_marks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from freetoken.moe.route_trace import MoeDecodeDiagnostics
+
+    monkeypatch.setenv("FREETOKEN_MOE_ROUTE_TRACE", str(tmp_path))
+    monkeypatch.setenv("FREETOKEN_MOE_ROUTE_TRACE_DUMP", "2")
+    monkeypatch.setenv("FREETOKEN_MOE_ROUTE_TRACE_STEPS", "3")
+    monkeypatch.delenv("FREETOKEN_MOE_HYBRID_CONTROL", raising=False)
+    cache = _diag_cache()
+    diag = MoeDecodeDiagnostics(cache, rank=1, top_k=2)
+    assert diag.enabled and tuple(cache.route_trace.shape) == (3, 3, 2)
+    diag.before_forward(SimpleNamespace(is_decode=False, input_ids=torch.zeros(5), size=1))
+    for step in range(4):
+        decode = SimpleNamespace(is_decode=True, size=1, reqs=[SimpleNamespace(uid=7 + step // 2)])
+        diag.before_forward(decode)
+        for layer in range(3):
+            cache.trace_routes(layer, torch.tensor([[step, 10 + layer]], dtype=torch.int32))
+        diag.after_forward(decode)
+    # a batch of two is not a batch-1 route and is never recorded
+    cache.trace_routes(0, torch.tensor([[1, 2], [3, 4]], dtype=torch.int32))
+    diag.dump()
+    data = np.load(tmp_path / "routes-rank1.npz")
+    ids = data["ids"]
+    assert ids.shape == (3, 3, 2)  # the ring stops at capacity instead of wrapping
+    assert ids[:, 0, 0].tolist() == [0, 1, 2]
+    assert ids[2, :, 1].tolist() == [10, 11, 12]
+    assert data["uid"].tolist() == [7, 7, 8]
+    assert data["prefill"].tolist() == [[0, 5]]
+    assert data["pool_sizes"].tolist() == [4, 4, 4]
+
+
+def test_hybrid_control_file_sets_the_fetch_cap_at_prefill(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from freetoken.moe.route_trace import MoeDecodeDiagnostics
+
+    control = tmp_path / "hybrid.conf"
+    monkeypatch.delenv("FREETOKEN_MOE_ROUTE_TRACE", raising=False)
+    monkeypatch.setenv("FREETOKEN_MOE_HYBRID_CONTROL", str(control))
+    cache = _diag_cache()
+    diag = MoeDecodeDiagnostics(cache, rank=0, top_k=2)
+    prefill = SimpleNamespace(is_decode=False, input_ids=torch.zeros(3), size=1)
+    decode = SimpleNamespace(is_decode=True, size=1, reqs=[SimpleNamespace(uid=1)])
+    diag.before_forward(prefill)  # no file yet: unchanged
+    assert cache.hybrid_max_fetch == 1 and cache.hybrid_fetch_fraction is not None
+    control.write_text("# same-load A/B\nmax_fetch=0\n")
+    os.utime(control, (1, 1))
+    diag.before_forward(decode)  # decode steps never re-read the file
+    assert cache.hybrid_max_fetch == 1
+    diag.before_forward(prefill)
+    assert cache.hybrid_max_fetch == 0 and cache.hybrid_fetch_fraction is None
+    control.write_text("max_fetch=8\n")
+    os.utime(control, (2, 2))
+    diag.before_forward(prefill)
+    assert cache.hybrid_max_fetch == 8
+    control.write_text("max_fetch=2\nasync=1\n")
+    os.utime(control, (3, 3))
+    diag.before_forward(prefill)
+    assert cache.hybrid_max_fetch == 2 and cache.hybrid_async and cache.drained == 0
+    control.write_text("async=0\n")
+    os.utime(control, (4, 4))
+    diag.before_forward(prefill)  # leaving async drains the side-stream copies first
+    assert not cache.hybrid_async and cache.drained == 1
+    control.write_text("admit_window=4\nidle_blocks=7\n")
+    os.utime(control, (5, 5))
+    diag.before_forward(prefill)
+    assert int(cache.hybrid_admit_window) == 4
+    assert cache.hybrid_async_idle_blocks == 7
+    control.write_text("max_fetch=-1\n")
+    os.utime(control, (6, 6))
+    with pytest.raises(ValueError):
+        diag.before_forward(prefill)
+
+
+def test_hybrid_control_file_sets_the_cpu_prefill_cap(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from freetoken.moe.route_trace import MoeDecodeDiagnostics
+
+    control = tmp_path / "hybrid.conf"
+    monkeypatch.delenv("FREETOKEN_MOE_ROUTE_TRACE", raising=False)
+    monkeypatch.setenv("FREETOKEN_MOE_HYBRID_CONTROL", str(control))
+    cache = _diag_cache()
+    cache.cpu_prefill_tokens, cache.cpu_executor = 64, SimpleNamespace(max_tokens=64)
+    diag = MoeDecodeDiagnostics(cache, rank=0, top_k=2)
+    prefill = SimpleNamespace(is_decode=False, input_ids=torch.zeros(3), size=1)
+    for mtime, value in ((1, 0), (2, 40), (3, 64)):  # same-load Q17 off/on
+        control.write_text(f"cpu_prefill_tokens={value}\n")
+        os.utime(control, (mtime, mtime))
+        diag.before_forward(prefill)
+        assert cache.cpu_prefill_tokens == value
+    control.write_text("cpu_prefill_tokens=65\n")  # past the pinned IO the CPU pool was sized for
+    os.utime(control, (4, 4))
+    with pytest.raises(ValueError):
+        diag.before_forward(prefill)
+    assert cache.cpu_prefill_tokens == 64
+
+
+def test_hybrid_control_file_retunes_the_decode_pacer(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from freetoken.engine.pacing import DecodePacer
+    from freetoken.moe.route_trace import MoeDecodeDiagnostics
+
+    control = tmp_path / "hybrid.conf"
+    monkeypatch.delenv("FREETOKEN_MOE_ROUTE_TRACE", raising=False)
+    monkeypatch.setenv("FREETOKEN_MOE_HYBRID_CONTROL", str(control))
+    pacer = DecodePacer(8.0, 60.0)
+    diag = MoeDecodeDiagnostics(_diag_cache(), rank=0, top_k=2, pacer=pacer)
+    control.write_text("pace_rate=7.3\npace_tau=94\n")
+    os.utime(control, (1, 1))
+    diag.before_forward(SimpleNamespace(is_decode=False, input_ids=torch.zeros(3), size=1))
+    assert (pacer.rate, pacer.tau) == (7.3, 94.0)
+
+
+def _memfd_reader(meta, q):
+    from freetoken.moe.host_banks import import_bank
+
+    t = import_bank(meta, pin=False)
+    q.put((float(t.float().sum()), tuple(t.shape), str(t.dtype)))
+
+
+def test_memfd_host_bank_is_mappable_by_another_process(monkeypatch):
+    """A1 prefill helpers stream the other stage's experts: a memfd bank must read back identically in a second process."""
+    import multiprocessing as mpc
+
+    import freetoken.moe.host_banks as hb
+
+    monkeypatch.setattr(hb, "_MEMFD", True)
+    bank = hb.HostBank((3, 5, 7), torch.uint8)
+    bank.tensor.copy_(torch.arange(105, dtype=torch.uint8).view(3, 5, 7))
+    meta = hb.export_bank(bank.tensor)
+    ctx = mpc.get_context("spawn")
+    q = ctx.Queue()
+    p = ctx.Process(target=_memfd_reader, args=(meta, q))
+    p.start()
+    got = q.get(timeout=60)
+    p.join(timeout=60)
+    assert got == (float(torch.arange(105).sum()), (3, 5, 7), "torch.uint8")
+    with pytest.raises(ValueError):
+        hb.export_bank(bank.tensor[1:])

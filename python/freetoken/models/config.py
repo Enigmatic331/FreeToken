@@ -127,6 +127,10 @@ class KVCacheGroupSpec:
     # (QSA groups, glm5_next kpool pools; 1 keeps the per-token BSA/DSA slab). The
     # pool factory and the KV cost model divide by the same value.
     index_ratio: int = 1
+    # Packed bytes for one MLA latent row. Zero keeps the ordinary
+    # head_dim * dtype.itemsize layout. This is resolved with the model config so
+    # allocation and the pre-allocation cost model cannot disagree.
+    kv_row_bytes: int = 0
     # Attention-type taxonomy value for this group; drives the backend capability
     # matrix and (with the pool factory) selects the KV pool family.
     attn_type: AttnType = AttnType.FULL
@@ -168,6 +172,7 @@ class FullAttentionGroupConfig(BaseAttentionGroupConfig):
     # GQA + ratio > 1 -> AttnType.QSA (Qwen3.8); MLA + ratio > 1 -> the glm5_next
     # kpool DSA layout (attn type stays DSA; the pool factory branches on mla).
     index_ratio: int = 1
+    kv_row_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -359,6 +364,9 @@ class ModelConfig:
     # Extra per-request tensors riding the LinearStatePool slots (see SlotStateSpec);
     # () for models without any. Requires a linear-attention group to ride on.
     slot_states: Tuple[SlotStateSpec, ...] = ()
+    # Optional rank-local global layer ids for model families using pipeline
+    # ownership rather than tensor parallelism.  None means every layer.
+    local_layer_ids: Tuple[int, ...] | None = None
 
     @property
     def is_moe(self) -> bool:
@@ -371,7 +379,9 @@ class ModelConfig:
         Models with leading dense layers (``first_k_dense_replace`` > 0, e.g. GLM-4)
         only store experts for the trailing layers; everything else has all layers MoE.
         """
-        return self.num_layers - self.first_k_dense_replace
+        if self.local_layer_ids is None:
+            return self.num_layers - self.first_k_dense_replace
+        return sum(i >= self.first_k_dense_replace for i in self.local_layer_ids)
 
     @property
     def is_multimodal(self) -> bool:
@@ -486,6 +496,7 @@ class ModelConfig:
                         index_head_dim=group.index_head_dim,
                         num_index_layers=group.num_index_layers,
                         index_ratio=group.index_ratio,
+                        kv_row_bytes=group.kv_row_bytes,
                         attn_type=_full_group_attn_type(group),
                     )
                 )

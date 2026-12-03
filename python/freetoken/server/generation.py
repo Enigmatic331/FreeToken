@@ -26,6 +26,7 @@ from freetoken.message import TokenizeMsg
 from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
 from freetoken.tokenizer.tokenize import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
+from freetoken.utils import init_logger
 
 try:
     # Chat templates render through jinja2 (a transformers dependency): a TemplateError means
@@ -150,13 +151,42 @@ class GenSpec:
         return self.parser_tools is not None
 
 
+logger = init_logger(__name__)
+
 # --------------------------------------------------------------------------- #
 # Wire-neutral builders (shared by every protocol's request->GenSpec converter).
 # --------------------------------------------------------------------------- #
-# Default max output (decode) tokens when a request omits one. Overridable per server via
-# --max-output-tokens (the Responses adapter passes that through); clamped to the remaining
-# context by the scheduler regardless.
+# Last-resort budget for a request that omits one, used only when the server config can report
+# neither --max-output-tokens nor a context length (adapter tests without a config). Live
+# requests go through configured_default_max_tokens(): --max-output-tokens when set, otherwise
+# the model's whole context, which the scheduler clamps to the context left after the prompt
+# (vLLM's omitted-max-tokens semantics; DS 19634c8e).
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
+_warned_budget_fallback = False
+
+
+def configured_default_max_tokens(config: Any) -> int:
+    """Output budget for a request that omits one: ``--max-output-tokens`` if set, else
+    ``max_seq_len`` ("until EOS or the context is full"; the scheduler clamps it to
+    ``max_seq_len - prompt``), else DEFAULT_MAX_OUTPUT_TOKENS with a one-time warning.
+    Shared by every protocol so Chat, Completions, Responses and Anthropic cannot drift."""
+    global _warned_budget_fallback
+    configured = getattr(config, "max_output_tokens", None)
+    if configured is not None:
+        return int(configured)
+    try:  # without --max-seq-len-override this reads the model config
+        context_length = int(getattr(config, "max_seq_len"))
+    except Exception:  # noqa: BLE001 -- a metadata lookup must never fail a request
+        context_length = 0
+    if context_length > 0:
+        return context_length
+    if not _warned_budget_fallback:
+        _warned_budget_fallback = True
+        logger.warning(
+            "no --max-output-tokens and no usable max_seq_len: requests that omit an output "
+            "budget get %d tokens", DEFAULT_MAX_OUTPUT_TOKENS,
+        )
+    return DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def resolve_sampling(
@@ -168,26 +198,39 @@ def resolve_sampling(
     ignore_eos: bool,
     model_sampling: dict[str, Any],
     stop: str | list[str] | None = None,
-    default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    default_max_tokens: int | None = None,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
-    filling unspecified fields from the checkpoint's recommended defaults."""
+    filling unspecified fields from the checkpoint's recommended defaults.
+
+    Output budget, first present wins: the request's own value, a checkpoint-recommended
+    ``max_tokens``, ``default_max_tokens`` (callers pass ``configured_default_max_tokens(
+    config)``), DEFAULT_MAX_OUTPUT_TOKENS. The scheduler then clamps it to the remaining
+    context."""
 
     def pick(value, key, framework):
         return value if value is not None else model_sampling.get(key, framework)
 
     stop_list = [stop] if isinstance(stop, str) else list(stop or [])
     # `is not None`, not truthiness: an explicit max_tokens=0 must not read as "unset" and
-    # silently become the 32k default. The engine cannot serve a zero-token budget either
-    # (the request would never become decodable, so the client would wait forever), so a
+    # silently become a default. The engine cannot serve a zero-token budget either (the
+    # request would never become decodable, so the client would wait forever), so a
     # non-positive value is a client error.
-    if max_tokens is not None and max_tokens < 1:
-        raise ValueError(f"max_tokens must be at least 1, got {max_tokens}")
+    resolved = max_tokens
+    if resolved is None:
+        resolved = model_sampling.get("max_tokens")
+    if resolved is None:
+        resolved = default_max_tokens
+    if resolved is None:
+        resolved = DEFAULT_MAX_OUTPUT_TOKENS
+    resolved = int(resolved)
+    if resolved < 1:
+        raise ValueError(f"max_tokens must be at least 1, got {resolved}")
     return SamplingParams(
         ignore_eos=ignore_eos,
-        max_tokens=default_max_tokens if max_tokens is None else max_tokens,
+        max_tokens=resolved,
         temperature=pick(temperature, "temperature", 0.0),
         top_k=pick(top_k, "top_k", -1),
         top_p=pick(top_p, "top_p", 1.0),

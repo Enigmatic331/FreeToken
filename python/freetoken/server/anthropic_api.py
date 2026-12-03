@@ -33,7 +33,7 @@ from .anthropic_models import (
     AnthropicUsage,
 )
 from .generation import (
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,  # noqa: F401 -- re-exported for callers and tests
     KEEPALIVE,
     ContentDelta,
     GenDone,
@@ -44,6 +44,7 @@ from .generation import (
     ToolCallArgsDelta,
     ToolCallsDelta,
     ToolCallStart,
+    configured_default_max_tokens,
     count_prompt_tokens,
     generate_events,
     generate_full,
@@ -117,9 +118,7 @@ async def handle_anthropic_messages(
         spec = convert_anthropic_to_genspec(
             req, model_sampling,
             reasoning_parser=getattr(state.config, "reasoning_parser", None),
-            default_max_tokens=(
-                getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
-            ),
+            default_max_tokens=configured_default_max_tokens(state.config),
             inline_system_policy=getattr(state.config, "anthropic_inline_system", "auto"),
         )
         uid = await submit_generation(spec, state)
@@ -314,7 +313,7 @@ def convert_anthropic_to_genspec(
     req: AnthropicMessagesRequest,
     model_sampling: dict[str, Any],
     reasoning_parser: str | None = None,
-    default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    default_max_tokens: int | None = None,
     inline_system_policy: str = "auto",
 ) -> GenSpec:
     messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(

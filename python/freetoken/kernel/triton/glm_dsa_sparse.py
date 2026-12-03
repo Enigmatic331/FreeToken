@@ -24,12 +24,33 @@ global rows -> ``o[b, m, h, 512]``.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.e4m3_compat import e4m3_native, e4m3_u8_to_f32
+
 BLOCK_H = 16
 BLOCK_T = 32
+# FREETOKEN_GLM_DSA_SPARSE_STAGES: software-pipeline depth of the single-program (prefill) kernel. Only how far its
+# loads run ahead changes; every output element's arithmetic is the same (bitwise, tested), unlike BLOCK_T or warps.
+_STAGES = int(os.environ.get("FREETOKEN_GLM_DSA_SPARSE_STAGES", "2"))
+# FREETOKEN_GLM_DSA_SPARSE_MMA: operand precision of the prefill (m > 1) kernel's two dots. "tf32" (default): operands
+# upcast to fp32, so the MMA is TF32; bf16 q / k / v are exact in TF32 and only p is rounded (to TF32). "bf16" (A1-X2,
+# NOT bit-exact, review-gated): bf16 operands, so p alone is rounded more coarsely (to bf16), as in FlashAttention-2.
+# With the packed FP8 latent the e4m3 codes widen exactly to bf16 and each 128-channel scale is applied after its
+# partial QK dot and folded into p for PV, so k and v stay exact there too. Decode (m == 1) always keeps TF32.
+_MMA = os.environ.get("FREETOKEN_GLM_DSA_SPARSE_MMA", "tf32")
+if _MMA not in ("tf32", "bf16"):
+    raise ValueError(f"FREETOKEN_GLM_DSA_SPARSE_MMA must be tf32 or bf16, got {_MMA!r}")
+_MMA_BF16 = _MMA == "bf16"
+FP8_GROUP = 128
+# Multi-query (prefill) calls over the packed FP8 latent take _glm_dsa_sparse_fp8_factored_kernel at this tile; its
+# operands are 2-4x smaller in shared memory than the per-element path's, whose 32-row tile does not fit.
+FP8_PREFILL_BLOCK_T = 32
+FP8_PREFILL_STAGES = 2
 MAX_SPLITS = 32
 MIN_TILES_PER_SPLIT = 4
 
@@ -50,7 +71,13 @@ def _glm_dsa_sparse_kernel(
     BLOCK_T: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     HAS_ROPE: tl.constexpr,
+    KV_FP8: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    MMA_BF16: tl.constexpr,
 ):
+    # KV_FP8 here is the per-element dequantization, used by decode (m == 1) only: multi-query FP8 calls take
+    # _glm_dsa_sparse_fp8_factored_kernel, which also carries their bf16 (A1-X2) form
+    tl.static_assert(not (KV_FP8 and MMA_BF16))
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
     pid_h = tl.program_id(2)
@@ -60,12 +87,20 @@ def _glm_dsa_sparse_kernel(
     offs_v = tl.arange(0, D_V)
 
     q_base = q_ptr + pid_b * stride_qb + pid_m * stride_qm + offs_h[:, None] * stride_qh
-    q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+    q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0)
+    if MMA_BF16:
+        q_v = q_v.to(tl.bfloat16)
+    else:
+        q_v = q_v.to(tl.float32)
     if HAS_ROPE:
         # NoPE checkpoints (glm5_next) have D_R == 0: tl.arange needs a non-empty
         # span, so the whole rope half is compiled out on the constexpr.
         offs_r = tl.arange(0, D_R)
-        q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+        q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0)
+        if MMA_BF16:
+            q_r = q_r.to(tl.bfloat16)
+        else:
+            q_r = q_r.to(tl.float32)
 
     m_i = tl.full((BLOCK_H,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -82,11 +117,41 @@ def _glm_dsa_sparse_kernel(
         idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
         valid = idxs >= 0
         kv_base = pool_ptr + idxs[:, None] * stride_pn
-        kv_v = tl.load(kv_base + offs_v[None, :] * stride_pd, mask=valid[:, None], other=0.0).to(tl.float32)
+        if KV_FP8:
+            codes = tl.load(kv_base + offs_v[None, :], mask=valid[:, None], other=0)
+            scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32))
+            scales = tl.load(
+                scale_ptr + (offs_v // 128)[None, :], mask=valid[:, None], other=0.0
+            )
+            kv_v = e4m3_u8_to_f32(codes) * scales
+        else:
+            kv_v = tl.load(
+                kv_base + offs_v[None, :] * stride_pd,
+                mask=valid[:, None], other=0.0,
+            )
+            if MMA_BF16:
+                kv_v = kv_v.to(tl.bfloat16)
+            else:
+                kv_v = kv_v.to(tl.float32)
 
         scores = tl.dot(q_v, tl.trans(kv_v))
         if HAS_ROPE:
-            kv_r = tl.load(kv_base + (D_V + offs_r[None, :]) * stride_pd, mask=valid[:, None], other=0.0).to(tl.float32)
+            if KV_FP8:
+                rope_ptr = (kv_base + D_V + (D_V // 128) * 4).to(
+                    tl.pointer_type(tl.bfloat16)
+                )
+                kv_r = tl.load(
+                    rope_ptr + offs_r[None, :], mask=valid[:, None], other=0.0
+                ).to(tl.float32)
+            else:
+                kv_r = tl.load(
+                    kv_base + (D_V + offs_r[None, :]) * stride_pd,
+                    mask=valid[:, None], other=0.0,
+                )
+                if MMA_BF16:
+                    kv_r = kv_r.to(tl.bfloat16)
+                else:
+                    kv_r = kv_r.to(tl.float32)
             scores += tl.dot(q_r, tl.trans(kv_r))
         scores = scores * scale
         scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -102,6 +167,129 @@ def _glm_dsa_sparse_kernel(
     o = acc / l_i[:, None]
     o_ptrs = o_ptr + pid_b * stride_ob + pid_m * stride_om + offs_h[:, None] * stride_oh + offs_v[None, :] * stride_od
     tl.store(o_ptrs, o.to(o_ptr.dtype.element_ty), mask=h_mask[:, None])
+
+
+@triton.jit
+def _op(x, MMA_BF16: tl.constexpr):
+    """A dot operand: bf16 for A1-X2, else fp32 (so the MMA runs TF32)."""
+    if MMA_BF16:
+        y = x.to(tl.bfloat16)
+    else:
+        y = x.to(tl.float32)
+    return y
+
+
+@triton.jit
+def _fp8_group(row, valid, g: tl.constexpr, D_V: tl.constexpr, NATIVE_E4M3: tl.constexpr, MMA_BF16: tl.constexpr):
+    """Group ``g`` of the packed rows ``row`` [BLOCK_T]: its 128 e4m3 codes as an exact dot operand (every e4m3
+    value is a bf16, and a TF32) and its fp32 scale [BLOCK_T]. The scale is NOT applied here."""
+    offs = g * 128 + tl.arange(0, 128)
+    codes = tl.load(row[:, None] + offs[None, :], mask=valid[:, None], other=0)
+    if NATIVE_E4M3:
+        c = _op(codes.to(tl.float8e4nv, bitcast=True), MMA_BF16)
+    else:
+        c = _op(e4m3_u8_to_f32(codes), MMA_BF16)
+    sc = tl.load((row + D_V).to(tl.pointer_type(tl.float32)) + g, mask=valid, other=0.0)
+    return c, sc
+
+
+@triton.jit
+def _glm_dsa_sparse_fp8_factored_kernel(
+    q_ptr, pool_ptr, o_ptr, idx_ptr, cnt_ptr,
+    scale,
+    H, TOPK,
+    stride_qb, stride_qm, stride_qh, stride_qd,
+    stride_pn,
+    stride_ob, stride_om, stride_oh, stride_od,
+    stride_ib, stride_im, stride_it,
+    stride_nb, stride_nm,
+    D_V: tl.constexpr,
+    D_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    HAS_COUNTS: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
+    MMA_BF16: tl.constexpr,
+):
+    """Multi-query (prefill) sparse MLA over the packed FP8 latent, with the per-128 scales factored out of the dots.
+
+    Row ``t``'s value in channel ``c`` of group ``g`` is ``code[t, c] * s[t, g]``. The QK dot runs per group on the
+    exact codes and scales each partial score by ``s[:, g]`` after the MMA; PV folds ``s[:, g]`` into p, so its one
+    operand rounding is ``p * s`` (to TF32, or to bf16 under MMA_BF16 = A1-X2). With the bf16-exact stored scales
+    (glm_mla_fp8) that product is exact wherever p is, so the bf16 form rounds what the BF16-KV path rounds. The
+    per-element path dequantizes ``code * s`` first, which both rounds k and v (to TF32) and gathers a scale per
+    element. Same online softmax, tile order and masking as ``_glm_dsa_sparse_kernel``; D_V is four 128-channel
+    groups (GLM-5.3's 512).
+    """
+    tl.static_assert(D_V == 4 * 128)
+    pid_m = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    pid_h = tl.program_id(2)
+
+    offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H
+    offs_g = tl.arange(0, 128)
+
+    q_base = q_ptr + pid_b * stride_qb + pid_m * stride_qm + offs_h[:, None] * stride_qh
+    q0 = _op(tl.load(q_base + offs_g[None, :] * stride_qd, mask=h_mask[:, None], other=0.0), MMA_BF16)
+    q1 = _op(tl.load(q_base + (128 + offs_g[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0), MMA_BF16)
+    q2 = _op(tl.load(q_base + (256 + offs_g[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0), MMA_BF16)
+    q3 = _op(tl.load(q_base + (384 + offs_g[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0), MMA_BF16)
+    if HAS_ROPE:
+        offs_r = tl.arange(0, D_R)
+        q_r = _op(tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0), MMA_BF16)
+
+    m_i = tl.full((BLOCK_H,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    acc3 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+
+    n_active = TOPK
+    if HAS_COUNTS:
+        n_active = tl.load(cnt_ptr + pid_b * stride_nb + pid_m * stride_nm)
+
+    idx_base = idx_ptr + pid_b * stride_ib + pid_m * stride_im
+    for t in range(0, tl.cdiv(n_active, BLOCK_T)):
+        offs_t = t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = offs_t < n_active
+        idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
+        valid = idxs >= 0
+        row = pool_ptr + idxs * stride_pn
+        c0, s0 = _fp8_group(row, valid, 0, D_V, NATIVE_E4M3, MMA_BF16)
+        c1, s1 = _fp8_group(row, valid, 1, D_V, NATIVE_E4M3, MMA_BF16)
+        c2, s2 = _fp8_group(row, valid, 2, D_V, NATIVE_E4M3, MMA_BF16)
+        c3, s3 = _fp8_group(row, valid, 3, D_V, NATIVE_E4M3, MMA_BF16)
+
+        scores = tl.dot(q0, tl.trans(c0)) * s0[None, :]
+        scores += tl.dot(q1, tl.trans(c1)) * s1[None, :]
+        scores += tl.dot(q2, tl.trans(c2)) * s2[None, :]
+        scores += tl.dot(q3, tl.trans(c3)) * s3[None, :]
+        if HAS_ROPE:
+            rope_ptr = (row + D_V + (D_V // 128) * 4).to(tl.pointer_type(tl.bfloat16))
+            kv_r = _op(tl.load(rope_ptr[:, None] + offs_r[None, :], mask=valid[:, None], other=0.0), MMA_BF16)
+            scores += tl.dot(q_r, tl.trans(kv_r))
+        scores = scores * scale
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.where(m_new == -float("inf"), 1.0, tl.exp(m_i - m_new))
+        p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc0 = acc0 * alpha[:, None] + tl.dot(_op(p * s0[None, :], MMA_BF16), c0)
+        acc1 = acc1 * alpha[:, None] + tl.dot(_op(p * s1[None, :], MMA_BF16), c1)
+        acc2 = acc2 * alpha[:, None] + tl.dot(_op(p * s2[None, :], MMA_BF16), c2)
+        acc3 = acc3 * alpha[:, None] + tl.dot(_op(p * s3[None, :], MMA_BF16), c3)
+        m_i = m_new
+
+    o_base = o_ptr + pid_b * stride_ob + pid_m * stride_om + offs_h[:, None] * stride_oh
+    o_ty = o_ptr.dtype.element_ty
+    tl.store(o_base + offs_g[None, :] * stride_od, (acc0 / l_i[:, None]).to(o_ty), mask=h_mask[:, None])
+    tl.store(o_base + (128 + offs_g[None, :]) * stride_od, (acc1 / l_i[:, None]).to(o_ty), mask=h_mask[:, None])
+    tl.store(o_base + (256 + offs_g[None, :]) * stride_od, (acc2 / l_i[:, None]).to(o_ty), mask=h_mask[:, None])
+    tl.store(o_base + (384 + offs_g[None, :]) * stride_od, (acc3 / l_i[:, None]).to(o_ty), mask=h_mask[:, None])
 
 
 @triton.jit
@@ -215,6 +403,8 @@ def _glm_dsa_splitk_kernel(
     BLOCK_T: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     HAS_ROPE: tl.constexpr,
+    KV_FP8: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
 ):
     """Stage 1 (decode flash-decoding): each program reduces one BLOCK_T-aligned slice of
@@ -256,11 +446,33 @@ def _glm_dsa_splitk_kernel(
             idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
             valid = idxs >= 0
             kv_base = pool_ptr + idxs[:, None] * stride_pn
-            kv_v = tl.load(kv_base + offs_v[None, :] * stride_pd, mask=valid[:, None], other=0.0).to(tl.float32)
+            if KV_FP8:
+                codes = tl.load(kv_base + offs_v[None, :], mask=valid[:, None], other=0)
+                scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32))
+                scales = tl.load(
+                    scale_ptr + (offs_v // 128)[None, :], mask=valid[:, None], other=0.0
+                )
+                kv_v = e4m3_u8_to_f32(codes) * scales
+            else:
+                kv_v = tl.load(
+                    kv_base + offs_v[None, :] * stride_pd,
+                    mask=valid[:, None], other=0.0,
+                ).to(tl.float32)
 
             scores = tl.dot(q_v, tl.trans(kv_v))
             if HAS_ROPE:
-                kv_r = tl.load(kv_base + (D_V + offs_r[None, :]) * stride_pd, mask=valid[:, None], other=0.0).to(tl.float32)
+                if KV_FP8:
+                    rope_ptr = (kv_base + D_V + (D_V // 128) * 4).to(
+                        tl.pointer_type(tl.bfloat16)
+                    )
+                    kv_r = tl.load(
+                        rope_ptr + offs_r[None, :], mask=valid[:, None], other=0.0
+                    ).to(tl.float32)
+                else:
+                    kv_r = tl.load(
+                        kv_base + (D_V + offs_r[None, :]) * stride_pd,
+                        mask=valid[:, None], other=0.0,
+                    ).to(tl.float32)
                 scores += tl.dot(q_r, tl.trans(kv_r))
             scores = scores * scale
             scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -331,14 +543,14 @@ def _glm_dsa_merge_kernel(
     tl.store(o_ptrs, o.to(o_ptr.dtype.element_ty))
 
 
-def _split_count(b: int, m: int, h: int, topk: int, device) -> int:
+def _split_count(b: int, m: int, h: int, topk: int, device, block_t: int = BLOCK_T) -> int:
     """0 = single-program kernel; decode splits until SMs are covered (dsv4 policy)."""
     if m != 1:
         return 0
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     n_splits = min(
         MAX_SPLITS,
-        triton.cdiv(topk, MIN_TILES_PER_SPLIT * BLOCK_T),
+        triton.cdiv(topk, MIN_TILES_PER_SPLIT * block_t),
         max(1, sm_count // (b * triton.cdiv(h, BLOCK_H))),
     )
     return n_splits if n_splits > 1 else 0
@@ -351,7 +563,9 @@ def glm_dsa_sparse_attn(
     softmax_scale: float,
     counts: torch.Tensor | None = None,  # [b, m] int32 live columns per query (device-read)
     d_v: int = 512,
+    kv_fp8: bool = False,
     force_splits: int | None = None,     # tests only: 0 = single-program, N = split-k N
+    mma_bf16: bool | None = None,        # None = FREETOKEN_GLM_DSA_SPARSE_MMA; only ever applied when m > 1
 ) -> torch.Tensor:
     """Sparse MLA attention over gathered latent rows; returns ``[b, m, h, d_v]``.
 
@@ -360,12 +574,24 @@ def glm_dsa_sparse_attn(
     query reads the same position-ordered row list, causally bounded by its own
     ``counts[q] = position + 1``, with zero per-query index materialization.
     """
+    # A1-X2 is prefill-only: decode (m == 1) keeps TF32 on every path, including the single-program kernel that large
+    # decode batches reach when _split_count returns 0.
+    x2 = (_MMA_BF16 if mma_bf16 is None else mma_bf16) and q.shape[1] > 1
     b, m, h, d = q.shape
     d_r = d - d_v
     topk = topk_idxs.shape[-1]
-    assert pool.shape[-1] == d, (pool.shape, d)
     q = q.contiguous()
-    pool_2d = pool.reshape(-1, d)
+    if kv_fp8:
+        from freetoken.kernel.triton.glm_mla_fp8 import glm_fp8_row_bytes
+
+        row_bytes = glm_fp8_row_bytes(d_v, d_r)
+        assert pool.dtype == torch.uint8 and pool.shape[-1] == row_bytes, (
+            pool.shape, pool.dtype, row_bytes
+        )
+    else:
+        row_bytes = 0
+        assert pool.shape[-1] == d, (pool.shape, d)
+    pool_2d = pool.reshape(-1, pool.shape[-1])
     assert pool_2d.stride(-1) == 1
     idx = topk_idxs.contiguous().to(torch.int32)
     broadcast_m = idx.shape[1] == 1 and m > 1
@@ -379,7 +605,11 @@ def glm_dsa_sparse_attn(
     else:
         cnt, stride_nb, stride_nm = idx, 0, 0
 
-    n_splits = _split_count(b, m, h, topk, q.device) if force_splits is None else force_splits
+    block_t = 16 if kv_fp8 else BLOCK_T
+    n_splits = (
+        _split_count(b, m, h, topk, q.device, block_t)
+        if force_splits is None else force_splits
+    )
     if n_splits:
         mid_o = q.new_empty(b, m, h, n_splits, d_v, dtype=torch.float32)
         mid_lse = q.new_empty(b, m, h, n_splits, dtype=torch.float32)
@@ -395,9 +625,10 @@ def glm_dsa_sparse_attn(
             idx.stride(0), 0 if broadcast_m else idx.stride(1), idx.stride(2),
             stride_nb, stride_nm,
             D_V=d_v, D_R=d_r,
-            BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T,
+            BLOCK_H=BLOCK_H, BLOCK_T=block_t,
             HAS_COUNTS=has_counts, HAS_ROPE=d_r > 0, NUM_SPLITS=n_splits,
-            num_warps=4, num_stages=2,
+            KV_FP8=kv_fp8, ROW_BYTES=row_bytes,
+            num_warps=4, num_stages=1 if kv_fp8 else 2,
         )
         grid2 = (m, b, h)
         _glm_dsa_merge_kernel[grid2](
@@ -411,6 +642,27 @@ def glm_dsa_sparse_attn(
         return o
 
     grid = (m, b, triton.cdiv(h, BLOCK_H))
+    if kv_fp8 and x2 and d_v != 4 * FP8_GROUP:
+        raise ValueError(f"bf16-operand FP8 attention needs four {FP8_GROUP}-channel groups, got d_v={d_v}")
+    if kv_fp8 and m > 1 and d_v == 4 * FP8_GROUP:
+        # prefill over the packed FP8 latent: factored scales (TF32, or bf16 under A1-X2); decode keeps the
+        # per-element path below and above
+        _glm_dsa_sparse_fp8_factored_kernel[grid](
+            q, pool_2d, o, idx, cnt,
+            float(softmax_scale),
+            h, topk,
+            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+            pool_2d.stride(0),
+            o.stride(0), o.stride(1), o.stride(2), o.stride(3),
+            idx.stride(0), 0 if broadcast_m else idx.stride(1), idx.stride(2),
+            stride_nb, stride_nm,
+            D_V=d_v, D_R=d_r,
+            BLOCK_H=BLOCK_H, BLOCK_T=FP8_PREFILL_BLOCK_T,
+            HAS_COUNTS=has_counts, HAS_ROPE=d_r > 0,
+            NATIVE_E4M3=e4m3_native(), MMA_BF16=x2,
+            num_warps=4, num_stages=FP8_PREFILL_STAGES,
+        )
+        return o
     _glm_dsa_sparse_kernel[grid](
         q, pool_2d, o, idx, cnt,
         float(softmax_scale),
@@ -421,9 +673,10 @@ def glm_dsa_sparse_attn(
         idx.stride(0), 0 if broadcast_m else idx.stride(1), idx.stride(2),
         stride_nb, stride_nm,
         D_V=d_v, D_R=d_r,
-        BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T,
+        BLOCK_H=BLOCK_H, BLOCK_T=block_t,
         HAS_COUNTS=has_counts, HAS_ROPE=d_r > 0,
-        num_warps=4, num_stages=2,
+        KV_FP8=kv_fp8, ROW_BYTES=row_bytes, MMA_BF16=x2,
+        num_warps=4, num_stages=1 if kv_fp8 else _STAGES,
     )
     return o
 

@@ -1,5 +1,5 @@
 import os
-from typing import TYPE_CHECKING, Iterator, Tuple
+from typing import TYPE_CHECKING, Callable, Iterator, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
@@ -19,11 +19,14 @@ if TYPE_CHECKING:
 # is computed outside the MoE layer. Such models call ``routed_forward`` with a
 # precomputed routing instead of going through the generic softmax+top-k path.
 TopK = Tuple[torch.Tensor, torch.Tensor]
+HiddenOverlap = Callable[[torch.Tensor], torch.Tensor]
 
 # Hybrid decode overlaps the CPU overflow GEMV behind the GPU PCIe fetch + GEMM by
 # default. Set FREETOKEN_HYBRID_OVERLAP=0 to force the serial path (CPU sync before the
 # GPU work) -- a measurement-only escape hatch to A/B the overlap benefit.
 _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
+# Token block of the non-overlap prefill expert GEMM (0 = whole batch at once).
+_PREFILL_GEMM_TOKENS = int(os.getenv("FREETOKEN_PREFILL_GEMM_TOKENS", "4096"))
 
 
 class MoELayer(BaseOP):
@@ -67,8 +70,13 @@ class MoELayer(BaseOP):
         self._comm = DistributedCommunicator()
 
         tp_info = get_tp_info()
-        self.tp_rank = tp_info.rank
-        self.tp_size = tp_size = tp_info.size
+        # A pipeline stage still belongs to the global worker group for boundary
+        # broadcasts, but it owns complete expert matrices.  Let the pipeline
+        # subclass opt out of tensor-parallel expert geometry before the quant
+        # method is selected; GGUF expert kernels correctly reject real TP>1.
+        pipeline_local = getattr(self, "_pipeline_local_experts", False)
+        self.tp_rank = 0 if pipeline_local else tp_info.rank
+        self.tp_size = tp_size = 1 if pipeline_local else tp_info.size
         self.renormalize = renormalize
         self.activation = activation
         self.apply_router_weight_on_input = apply_router_weight_on_input
@@ -109,7 +117,9 @@ class MoELayer(BaseOP):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        overlap: HiddenOverlap | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Expert compute for an externally computed routing decision (``TopK``).
 
         Same name and shape as ``OffloadMoELayer.routed_forward`` so a model with
@@ -123,8 +133,10 @@ class MoELayer(BaseOP):
         ``hidden_states`` may also be overwritten by the expert kernel. Compute
         shared branches that need the original input before calling this method.
         """
+        overlapped = overlap(hidden_states) if overlap is not None else None
         out = self._resident_gemm(hidden_states, topk_weights, topk_ids)
-        return self._maybe_all_reduce(out)
+        out = self._maybe_all_reduce(out)
+        return out if overlap is None else (out, overlapped)
 
     def forward(
         self,
@@ -205,7 +217,9 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        overlap: HiddenOverlap | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Expert compute for an externally computed routing decision (``TopK``).
 
         The entry point for models whose router does not fit ``fused_topk`` (sigmoid
@@ -218,10 +232,18 @@ class OffloadMoELayer(MoELayer):
         """
         ctx = get_global_ctx()
         if ctx.batch.is_prefill:
+            overlapped = overlap(hidden_states) if overlap is not None else None
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
-            out = self._decode_routed(hidden_states, topk_weights, topk_ids)
-        return self._maybe_all_reduce(out)
+            decoded = self._decode_routed(
+                hidden_states, topk_weights, topk_ids, overlap=overlap
+            )
+            if overlap is not None:
+                out, overlapped = decoded
+            else:
+                out, overlapped = decoded, None
+        out = self._maybe_all_reduce(out)
+        return out if overlap is None else (out, overlapped)
 
     def decode_forward(
         self,
@@ -262,7 +284,9 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        overlap: HiddenOverlap | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """On-demand load: ``ensure_experts`` rewrites ``topk_ids`` into cache slot
         ids in place (loading missing experts), then the GEMM reads the full slot
         cache. All device-side with fixed shapes, so the decode call is CUDA-graph
@@ -275,15 +299,22 @@ class OffloadMoELayer(MoELayer):
         ids), so no ``ensure_experts``/``copy_missing`` here."""
         cache = self.offload_cache
         assert cache is not None
+        if cache.route_trace is not None:
+            cache.trace_routes(self.layer_id, topk_ids)
         if cache.is_cpu_layer(self.layer_id):
             executor = cache.cpu_executor
             assert executor is not None, "CPU MoE executor was not initialized"
-            return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
+            overlapped = overlap(hidden_states) if overlap is not None else None
+            out = executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
+            return out if overlap is None else (out, overlapped)
         if cache.decode_target == "hybrid":
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+            return self._decode_hybrid(
+                cache, hidden_states, topk_weights, topk_ids, overlap=overlap
+            )
         cache.ensure_experts(self.layer_id, topk_ids)
         cache.copy_missing()
-        return self._expert_gemm(
+        overlapped = overlap(hidden_states) if overlap is not None else None
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -293,6 +324,7 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
         )
+        return out if overlap is None else (out, overlapped)
 
     def _decode_hybrid(
         self,
@@ -300,7 +332,9 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        overlap: HiddenOverlap | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Hybrid decode: GPU computes cache hits + <=K freshly-fetched experts, the CPU
         computes the overflow misses, overlapped, then the partials merge.
 
@@ -320,9 +354,39 @@ class OffloadMoELayer(MoELayer):
         clamp = not self.skips_inactive_slots
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
+        if cache.hybrid_async:
+            # Deferred admission starts the copy only after this layer's CPU experts finish, so the
+            # DMA reads host DRAM while the GPU runs the next layer instead of competing with the
+            # CPU GEMV. The stage's last layer copies early: its copy would otherwise extend the
+            # stage-end join that every outgoing broadcast waits for.
+            defer = (
+                cache.hybrid_async_defer
+                and not cache.hybrid_async_idle
+                and self.layer_id != cache.num_layers - 1
+            )
+            if cache.hybrid_async_idle:
+                cache.snapshot_admission(self.layer_id)
+            elif not defer:
+                cache.copy_missing_async(self.layer_id)
+            overlapped = overlap(hidden_states) if overlap is not None else None
+            gpu_routed = self._expert_gemm(
+                cache,
+                hidden_states,
+                gpu_w,
+                gpu_slots,
+                views=cache.pool_bank_views(self.layer_id),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
+            out = executor.decode_sync(pending, add_to=gpu_routed)
+            if defer:
+                cache.copy_missing_async(self.layer_id)
+            return out if overlap is None else (out, overlapped)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
         # PCIe fetch + GPU GEMM, serializing the two so an A/B isolates the overlap win.
+        overlapped = overlap(hidden_states) if overlap is not None else None
         cpu_routed_early = (
             executor.decode_sync(pending) if not _HYBRID_OVERLAP else None
         )
@@ -339,8 +403,10 @@ class OffloadMoELayer(MoELayer):
             is_prefill=False,
         )
         if not _HYBRID_OVERLAP:
-            return gpu_routed + cpu_routed_early
-        return executor.decode_sync(pending, add_to=gpu_routed)
+            out = gpu_routed + cpu_routed_early
+        else:
+            out = executor.decode_sync(pending, add_to=gpu_routed)
+        return out if overlap is None else (out, overlapped)
 
     def _prefill_routed(
         self,
@@ -354,6 +420,23 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        executor = cache.cpu_executor
+        if (
+            0 < hidden_states.shape[0] <= cache.cpu_prefill_tokens
+            and cache.decode_target == "hybrid"
+            and executor is not None
+            and hidden_states.shape[0] <= executor.max_tokens
+        ):
+            # Q17: a short prefill reads each routed expert once from host DRAM on the CPU pool (multirow) instead of
+            # staging it over PCIe; nothing is staged (so nothing to release), and the decode cache is untouched.
+            cache.log_prefill_routes(self.layer_id, topk_ids)
+            return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
+        if not cache.can_stage_prefill():
+            # the staging writes below would run past the slot banks
+            raise RuntimeError(
+                f"MoE layer {self.layer_id}: a {hidden_states.shape[0]}-token prefill needs staging, but "
+                "FREETOKEN_MOE_NO_PREFILL_STAGING sized the slot cache below one layer"
+            )
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
             out = self._expert_gemm(
@@ -368,18 +451,35 @@ class OffloadMoELayer(MoELayer):
             )
             cache.release_prefill_layer(self.layer_id)
             return out
-        cache.materialize_layer(self.layer_id)
+        # A1 masks routes served by static expert ranks with id -1. Staging the
+        # entire layer would erase the prefill gain; pack only the remaining
+        # routed experts even when the generic sparse-prefill heuristic is off.
+        masked_remote = bool((topk_ids < 0).any())
+        if (cache.sparse_prefill or masked_remote) and not cache.is_unpinned_layer(self.layer_id):
+            topk_ids = cache.materialize_routed(self.layer_id, topk_ids)
+        else:
+            cache.materialize_layer(self.layer_id)
         cache.copy_missing()
-        out = self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.stage_views(self.layer_id, 0),
-            n=self.num_experts,
-            alphas=cache.alphas_for_layer(self.layer_id),
-            is_prefill=True,
-        )
+        views, alphas = cache.stage_views(self.layer_id, 0), cache.alphas_for_layer(self.layer_id)
+        rows = hidden_states.shape[0]
+        step = _PREFILL_GEMM_TOKENS if _PREFILL_GEMM_TOKENS > 0 else rows
+        if rows <= step:
+            out = self._expert_gemm(
+                cache, hidden_states, topk_weights, topk_ids,
+                views=views, n=self.num_experts, alphas=alphas, is_prefill=True,
+            )
+        else:
+            # one staging of the routed experts serves the whole macro-chunk; the GEMM runs in
+            # fixed-size token blocks so its workspace stays at one block's size
+            out = torch.empty_like(hidden_states)
+            for s0 in range(0, rows, step):
+                s1 = min(s0 + step, rows)
+                out[s0:s1] = self._expert_gemm(
+                    cache, hidden_states[s0:s1], topk_weights[s0:s1], topk_ids[s0:s1],
+                    views=views, n=self.num_experts, alphas=alphas, is_prefill=True,
+                )
+        if cache.prefill_promote > 0:
+            cache.promote_staged(self.layer_id)
         cache.release_prefill_layer(self.layer_id)
         return out
 
@@ -420,6 +520,15 @@ class OffloadMoELayer(MoELayer):
         return self.quant_method.apply(
             hidden_states, topk_weights, topk_ids, view, layer=self, is_prefill=is_prefill
         )
+
+
+class PipelineOffloadMoELayer(OffloadMoELayer):
+    """Stage-local offload experts that never enter TP collectives."""
+
+    _pipeline_local_experts = True
+
+    def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states
 
 
 def iter_moe_layers(model) -> Iterator[MoELayer]:

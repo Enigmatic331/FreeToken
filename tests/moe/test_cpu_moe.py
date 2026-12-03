@@ -765,3 +765,52 @@ def test_cpu_moe_executor_is_collectable():
     if watchdog is not None:
         watchdog.join(timeout=5.0)  # exits on the first tick after the weakref dies
         assert not watchdog.is_alive(), "watchdog thread must exit after executor GC"
+
+
+def test_stage_placement_shares_workers_and_separates_coordinators(monkeypatch):
+    """Pipeline stages run one at a time: every stage's pool gets the same worker cores,
+    each stage gets its own coordinator core, and shared pools are marked for parking."""
+    from freetoken.moe import cpu_executor
+
+    monkeypatch.setattr(cpu_executor, "physical_core_cpus", lambda: list(range(8)))
+    places = [cpu_executor.stage_placement(rank, 4) for rank in range(4)]
+    assert all(p.workers == (0, 1, 2, 3) for p in places)
+    assert [p.coordinator for p in places] == [4, 5, 6, 7]
+    assert all(p.shared for p in places)
+    assert cpu_executor.stage_placement(1, 4, requested=2).workers == (0, 1)
+    assert not cpu_executor.stage_placement(0, 1).shared
+    with pytest.raises(ValueError):
+        cpu_executor.stage_placement(0, 7)
+
+
+def test_shared_placement_parks_and_computes_exactly():
+    """A shared-core placement pins the given workers, disables spin-waiting, and leaves
+    the expert math unchanged (bf16 banks against a float reference)."""
+    from freetoken.moe.cpu_executor import CpuMoeExecutor, CpuPlacement
+
+    torch.manual_seed(0)
+    E, H, I = 4, 64, 32
+    gate_up = (torch.randn(E, 2 * I, H) * 0.1).to(torch.bfloat16)
+    down = (torch.randn(E, H, I) * 0.1).to(torch.bfloat16)
+    cache = SimpleNamespace(
+        quant_format="bf16", bank_sources={"gate_up": [gate_up], "down": [down]},
+        num_layers=1, num_experts=E, decode_target="cpu", cpu_executor=None,
+    )
+    placement = CpuPlacement(workers=(0, 1), coordinator=2, shared=True)
+    ex = CpuMoeExecutor(
+        cache, top_k=2, activation="silu", apply_router_weight_on_input=False, num_threads=0,
+        max_tokens=1, device=torch.device("cpu"), placement=placement,
+    )
+    assert ex.core_ids == [0, 1] and ex.num_threads == 2 and not ex.spin_wait
+    x = (torch.randn(1, H) * 0.5).to(torch.bfloat16)
+    ids = torch.tensor([[3, 1]], dtype=torch.int32)
+    w = torch.tensor([[0.75, 0.25]], dtype=torch.float32)
+    ex._io["x"].copy_(x)
+    ex._io["ids"].copy_(ids)
+    ex._io["w"].copy_(w)
+    ex._ext.run(0, 1)
+    ref = torch.zeros(H)
+    for e, weight in zip(ids[0].tolist(), w[0].tolist()):
+        gu = gate_up[e].float() @ x[0].float()
+        ref += weight * (down[e].float() @ (Fn.silu(gu[:I]) * gu[I:]))
+    torch.testing.assert_close(ex._io["y"][0].float(), ref, atol=2e-2, rtol=2e-2)

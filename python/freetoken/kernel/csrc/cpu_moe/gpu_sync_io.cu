@@ -23,15 +23,13 @@ __device__ inline uint16_t float_to_bf16_bits(float f) {
 __global__ void publish_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ ids, const float* __restrict__ w,
                                int64_t n_x, int64_t n_ids, uint16_t* io_x, int32_t* io_ids, float* io_w,
                                volatile int64_t* ready, volatile int64_t* done, int64_t task, int32_t* has_cpu) {
-  __shared__ int any;
-  if (threadIdx.x == 0) any = 0;
-  __syncthreads();
+  int mine = 0;
   for (int64_t i = threadIdx.x; i < n_ids; i += blockDim.x)
-    if (ids[i] >= 0) any = 1;
-  __syncthreads();
-  if (!any) {
+    if (ids[i] >= 0) mine = 1;
+  if (!__syncthreads_or(mine)) {
     if (threadIdx.x == 0) {
       *has_cpu = 0;
+      __threadfence_system();  // has_cpu is visible before the waiter sees done
       *done = 1;
       __threadfence_system();
     }

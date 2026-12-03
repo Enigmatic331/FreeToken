@@ -16,6 +16,7 @@ from transformers import PreTrainedTokenizerBase
 if TYPE_CHECKING:
     from freetoken.mm.processor import MMProcessor
 
+from .control_guard import ControlTokenGuard
 from .effort import (
     EffortProfile,
     ThinkingProfile,
@@ -56,6 +57,7 @@ class TokenizeManager:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
         self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        self._control_guard = ControlTokenGuard(tokenizer)
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -67,18 +69,30 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            prompt = self.render_prompt(msg)
+            prompt, originals = self._prepare_prompt(msg)
             # A jinja chat template owns every special token (HF's apply_chat_template
             # tokenizes with add_special_tokens=False for the same reason): tokenizers
             # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
             # the template already rendered one. Raw-string prompts and the dsv4
             # encoder path keep the default.
             templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
+            if originals:
+                ids = self._control_guard.encode(
+                    prompt,
+                    originals,
+                    self._encode_template_segment,
+                    add_special_tokens=not templated,
+                )
+                input_ids = torch.tensor(ids, dtype=torch.int32)
+                logger.info(
+                    "encoded %d client control-token spelling(s) as plain text for request %s",
+                    len(originals),
+                    msg.uid,
+                )
+            else:
+                input_ids = self.tokenizer.encode(  # type: ignore
                     prompt, return_tensors="pt", add_special_tokens=not templated
                 )
-            )
             input_ids = input_ids.view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
@@ -105,8 +119,16 @@ class TokenizeManager:
         validate a request before committing an SSE stream. Sanitizes
         ``reasoning_effort`` first: every render path (worker, frontend
         validation, count_tokens) must quantize identically."""
+        prompt, originals = self._prepare_prompt(msg)
+        return self._control_guard.restore(prompt, originals) if originals else prompt
+
+    def _encode_template_segment(self, text: str) -> list[int]:
+        ids = self.tokenizer.encode(text, return_tensors="pt", add_special_tokens=False)
+        return ids.view(-1).tolist()
+
+    def _prepare_prompt(self, msg: TokenizeMsg) -> tuple[str, list[str]]:
         if not isinstance(msg.text, list):
-            return msg.text
+            return msg.text, []
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         messages = msg.text
         if msg.inline_system_policy is not None:
@@ -117,7 +139,14 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return self._render(messages, msg.tools, kwargs, images=msg.images)
+        messages = _merge_visible_text_runs(messages, self._control_guard)
+        guarded, originals = self._control_guard.neutralize(
+            {"messages": messages, "tools": msg.tools}
+        )
+        prompt = self._render(
+            guarded["messages"], guarded["tools"], kwargs, images=msg.images
+        )
+        return prompt, originals
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -238,6 +267,57 @@ def _load_dsv4_encoder_if_needed(tokenizer: PreTrainedTokenizerBase) -> ModuleTy
     if not hasattr(module, "encode_messages"):
         return None
     return module
+
+
+def _merge_visible_text_runs(
+    obj: Any, guard: ControlTokenGuard, *, visible: bool = False
+) -> Any:
+    """Join adjacent text blocks wherever a chat template concatenates them.
+
+    Without this normalization, two harmless-looking multipart blocks such as
+    ``"<tool_"`` and ``"call>"`` can become one control-token spelling only
+    after Jinja renders them. JSON/schema lists are deliberately not coalesced:
+    their punctuation already keeps values separate and list boundaries matter.
+    """
+    if isinstance(obj, dict):
+        return {
+            key: _merge_visible_text_runs(
+                value, guard, visible=key in ("content", "output")
+            )
+            for key, value in obj.items()
+        }
+    if not isinstance(obj, list):
+        return obj
+
+    items = [_merge_visible_text_runs(item, guard) for item in obj]
+    if not visible:
+        return items
+    merged: list[Any] = []
+    text_run: list[tuple[Any, str]] = []
+
+    def flush() -> None:
+        if text_run:
+            joined = "".join(text for _, text in text_run)
+            if len(text_run) > 1 and guard.contains_reserved(joined):
+                merged.append({"type": "text", "text": joined})
+            else:
+                merged.extend(item for item, _ in text_run)
+            text_run.clear()
+
+    for item in items:
+        if isinstance(item, str):
+            text_run.append((item, item))
+        elif (
+            isinstance(item, dict)
+            and item.get("type") == "text"
+            and isinstance(item.get("text"), str)
+        ):
+            text_run.append((item, item["text"]))
+        else:
+            flush()
+            merged.append(item)
+    flush()
+    return merged
 
 
 def _apply_dsv4_chat_encoder(

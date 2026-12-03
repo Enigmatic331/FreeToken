@@ -403,6 +403,17 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "GlmMoeDsaForCausalLM",
         packed_modules_mapping=_EXPERTS_PACKED,
     ),
+    # llama.cpp glm-dsa GGUF (full GLM-5.2 / GLM-5.3). kv_b is stored as
+    # separate per-head K/V tensors and is dequantized by the family adapter for
+    # MLA weight absorption; the remaining projections stay in their GGUF types.
+    "GlmMoeDsaGGUFForCausalLM": ModelSpec(
+        "freetoken.models.glm_moe_dsa",
+        "GlmMoeDsaForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
+        packed_modules_mapping=_EXPERTS_PACKED,
+        unquantized_modules=("*.self_attn.kv_b_proj",),
+    ),
     # GLM-5.3-Flash (model_type glm5_next): hybrid KDA linear attention (34/45 layers)
     # + NoPE-MLA/DSA with a kpool-compressed indexer (11/45), mHC x4 residual streams,
     # 288-expert sigmoid/noaux_tc MoE; natively-multimodal wrapper config (text tower

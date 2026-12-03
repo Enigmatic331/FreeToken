@@ -23,7 +23,7 @@ from .api_models import (
 from .function_call_parser import ToolCallItem
 from .request_logger import log_request
 from .generation import (
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,  # noqa: F401 -- re-exported for callers and tests
     ContentDelta,
     GenDone,
     GenerationError,
@@ -32,6 +32,7 @@ from .generation import (
     ToolCallArgsDelta,
     ToolCallsDelta,
     ToolCallStart,
+    configured_default_max_tokens,
     generate_events,
     generate_full,
     prerender_error,
@@ -59,7 +60,7 @@ def _thinking_type(req: Any) -> str | None:
 def chat_request_to_genspec(
     req: ChatCompletionRequest,
     model_sampling: dict[str, Any],
-    default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    default_max_tokens: int | None = None,
 ) -> GenSpec:
     """OpenAI ChatCompletionRequest -> GenSpec (the OpenAI 'to_sampling_params')."""
     from .model_meta import effort_toggle_kwargs
@@ -184,9 +185,7 @@ async def handle_chat_completion(
             )
 
     try:
-        default_max_tokens = (
-            getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
-        )
+        default_max_tokens = configured_default_max_tokens(state.config)
         spec = chat_request_to_genspec(req, model_sampling, default_max_tokens=default_max_tokens)
     except ValueError as exc:
         return create_error_response(str(exc))
@@ -397,9 +396,7 @@ async def handle_completion(
     if unsupported is not None:
         return create_error_response(unsupported)
     try:  # surfaces an out-of-range max_tokens as a 400 rather than a 500 from the worker
-        default_max_tokens = (
-            getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
-        )
+        default_max_tokens = configured_default_max_tokens(state.config)
         _resolve_sampling(req, model_sampling, default_max_tokens=default_max_tokens)
     except ValueError as exc:
         return create_error_response(str(exc), param="max_tokens")
@@ -541,7 +538,7 @@ def create_error_response(
 def _resolve_sampling(
     req: ChatCompletionRequest | CompletionRequest,
     model_sampling: dict[str, Any],
-    default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    default_max_tokens: int | None = None,
 ) -> SamplingParams:
     return resolve_sampling(
         temperature=req.temperature,

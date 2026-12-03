@@ -87,12 +87,21 @@ def _terminate_backend_workers(processes: List[Any]) -> None:
             continue
 
 
+def _hard_exit_after_backend_death() -> None:
+    """Exit nonzero so the service manager sees a fatally broken backend (DS b1ab745).
+
+    A graceful SIGTERM is not enough: uvicorn then waits for the active requests, which can
+    never finish once a scheduler is dead, so the listener closes while this process stays
+    alive and the unit still reads "active"."""
+    if _SHUTTING_DOWN.is_set():
+        return  # an external stop got here first
+    logger.error("Backend worker is gone and cannot be restarted; exiting for the service manager")
+    os._exit(1)
+
+
 def _exit_after_backend_death(grace_s: float) -> threading.Timer:
     def _stop() -> None:
-        if _SHUTTING_DOWN.is_set():
-            return  # an external stop got here first
-        logger.error("Backend worker is gone and cannot be restarted; stopping the API server")
-        os.kill(os.getpid(), signal.SIGTERM)
+        _hard_exit_after_backend_death()
 
     timer = threading.Timer(grace_s, _stop)
     timer.daemon = True

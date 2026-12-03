@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
 
@@ -21,6 +22,20 @@ if TYPE_CHECKING:
     from .table import TableManager
 
 logger = init_logger(__name__)
+
+
+def _deep_chunk(value: str | None) -> tuple[int, int] | None:
+    """``FREETOKEN_PREFILL_DEEP_CHUNK=<context>:<rows>``: a chunk that starts at or past ``context`` cached tokens is at
+    most ``rows`` long, so long-context attention temporaries never meet the largest chunk's activations."""
+    if not value:
+        return None
+    context, rows = (int(v) for v in value.split(":"))
+    if context < 0 or rows <= 0:
+        raise ValueError(f"FREETOKEN_PREFILL_DEEP_CHUNK={value!r}: expected <context >= 0>:<rows > 0>")
+    return context, rows
+
+
+_DEEP_CHUNK = _deep_chunk(os.environ.get("FREETOKEN_PREFILL_DEEP_CHUNK"))
 
 
 def _maybe_pinned(t: torch.Tensor) -> torch.Tensor:
@@ -146,6 +161,8 @@ class PrefillAdder:
     ) -> Req | None:
         remain_len = pending_req.input_len - cached_len
         chunk_size = min(self.token_budget, remain_len)
+        if _DEEP_CHUNK is not None and cached_len >= _DEEP_CHUNK[0]:
+            chunk_size = min(chunk_size, _DEEP_CHUNK[1])
         if self.cache_manager.swa_paged:
             # Cap this chunk by the swa the pool can back this pass. swa is allocated per token in
             # allocate_paged, and token_budget (max_extend_tokens, default 8192) won't chunk a

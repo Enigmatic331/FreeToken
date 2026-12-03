@@ -30,12 +30,14 @@ split does not fit the generic ``forward(q, k, v)`` contract).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Tuple, NamedTuple
 
 import torch
 from freetoken.core import Batch, get_global_ctx
 
+from . import dsa_dump
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
 from .dsa_indexer import DSAIndexerMixin
 
@@ -48,6 +50,8 @@ _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 # position (floor 16 x 1M positions x 4 B = 64 MB), not open-ended.
 _PREFILL_SCORE_BYTES = 128 << 20
 _PREFILL_SCORE_CHUNK = 512
+_TILED_PREFILL = os.environ.get("FREETOKEN_GLM_DSA_TILED_PREFILL", "1") == "1"
+_TILED_GROUPS_S = int(os.environ.get("FREETOKEN_GLM_DSA_TILED_GROUPS", "1"))
 
 
 class KpoolPlan(NamedTuple):
@@ -136,6 +140,9 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
         self._kvlen_buf: torch.Tensor | None = None
         self.max_seq_len = 0
         self.capture_bs: List[int] = []
+        # IDX-WIDTH R1 (default off): the indexer width of the graph being captured / replayed, set by the graph
+        # runner only when FREETOKEN_GLM_IDX_WIDTH_BUCKETS is set. None = the full staged width (unchanged).
+        self.graph_width: int | None = None
 
     # ----- model-family hooks (overridden by the glm5_next kpool backend) ---------------
     def _model_args(self, config: ModelConfig):
@@ -151,7 +158,10 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
         lead = None
         # Capped to the SERVED layer count (dev num_layers overrides must not
         # index slots past the pool the factory sized from the same cap).
-        for lid, kind in enumerate(args.indexer_types[: config.num_layers]):
+        specs = config.kv_cache_group_specs()
+        layer_ids = specs[0].layer_ids if specs else tuple(range(config.num_layers))
+        for lid in layer_ids:
+            kind = args.indexer_types[lid]
             if kind == "full":
                 lead = lid
                 self._idx_slot[lid] = len(self._idx_slot)
@@ -200,7 +210,7 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
 
         return glm_dsa_sparse_attn(
             q_cat, self.kvcache.latent_rows(layer_id), sel, self.sm_scale,
-            counts=cnt, d_v=self.kv_lora_rank,
+            counts=cnt, d_v=self.kv_lora_rank, kv_fp8=self.kvcache.kv_fp8,
         )
 
     def mla_forward(
@@ -266,12 +276,33 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
         ``start_pos`` is the request's first query position -- a host int
         (cached_len), so no device->host sync on the prefill path."""
         kv_len = rows.numel()
-        k_all = self.kvcache.index_k_cache(slot).index_select(0, rows.long())
         k_sel = min(self.index_topk, kv_len)
         m = q_idx.shape[0]
         sel = torch.empty(m, k_sel, dtype=torch.int32, device=self.device)
-        # Bound the fp32 [chunk, kv_len] logits transient (worst case is capped by the
-        # model's max_position: floor 16 x 1M x 4 B = 64 MB, see _PREFILL_SCORE_BYTES).
+        if _TILED_PREFILL:
+            from freetoken.kernel.triton.dsv4.indexer import indexer_logits_causal
+
+            t_eff = min(kv_len, max(start_pos + m, k_sel))
+            rows_eff = rows[:t_eff]
+            k_sub = self.kvcache.index_k_cache(slot).index_select(0, rows_eff.long())
+            chunk = max(16, min(_PREFILL_SCORE_CHUNK, _PREFILL_SCORE_BYTES // max(t_eff * 4, 1)))
+            sc_buf = torch.empty(min(chunk, m), t_eff, dtype=torch.float32, device=self.device)
+            w_scaled = (w * self.index_scale).to(torch.float32)
+            for s0 in range(0, m, chunk):
+                s1 = min(s0 + chunk, m)
+                seqlen = s1 - s0
+                scores = indexer_logits_causal(
+                    q_idx[s0:s1], k_sub, w_scaled[s0:s1], start_pos + s0,
+                    out=sc_buf[:seqlen], out_dtype=torch.float32, groups_s=_TILED_GROUPS_S,
+                )
+                picks = scores.topk(k_sel, dim=-1, sorted=False)[1]
+                live = (start_pos + s0 + torch.arange(1, seqlen + 1, device=self.device)).unsqueeze(1)
+                picks = torch.where(picks >= live, -1, picks)
+                sel[s0:s1] = self.dsa_map_rows(picks, rows_eff.view(1, -1).expand(seqlen, -1))
+            cnt = torch.clamp(positions + 1, max=k_sel).to(torch.int32)
+            return sel.view(1, m, k_sel), cnt.view(1, m)
+
+        k_all = self.kvcache.index_k_cache(slot).index_select(0, rows.long())
         chunk = max(16, min(_PREFILL_SCORE_CHUNK, _PREFILL_SCORE_BYTES // max(kv_len * 4, 1)))
         for s0 in range(0, m, chunk):
             s1 = min(s0 + chunk, m)
@@ -300,7 +331,7 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
                 self._select_prefill(
                     self._idx_slot[layer_id],
                     q_idx[qo[i] : qo[i + 1]], w[qo[i] : qo[i + 1]],
-                    page_table[r.table_idx, : r.device_len],
+                    page_table[r.table_idx, : kv_lens[i]],
                     batch.positions[qo[i] : qo[i + 1]],
                     kv_lens[i] - (qo[i + 1] - qo[i]),  # cached_len == first position
                 )
@@ -318,12 +349,26 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
                 # token at kv <= index_topk, and the ablation attends everything).
                 # One shared row list broadcast across queries (stride 0), causality
                 # through per-query counts.
-                sel = page_table[r.table_idx, : r.device_len].view(1, 1, -1).to(torch.int32)
+                sel = page_table[r.table_idx, : kv_lens[i]].view(1, 1, -1).to(torch.int32)
                 cnt = (batch.positions[qo[i] : qo[i + 1]] + 1).to(torch.int32).view(1, m)
             o[qo[i] : qo[i + 1]] = self._attend(
                 q_cat[qo[i] : qo[i + 1]].view(1, m, self.num_heads, self.latent_dim),
                 layer_id, sel, cnt,
             ).view(m, self.num_heads, self.kv_lora_rank)
+            if dsa_dump.ACTIVE and dsa_dump.armed(layer_id):
+                lead = self._leader[layer_id] if self.dsa_enabled else layer_id
+                own = inputs is not None and self.dsa_enabled
+                dsa_dump.dump_request(
+                    layer_id=layer_id, leader=lead, uid=r.uid, pos0=kv_lens[i] - m,
+                    rows=page_table[r.table_idx, : kv_lens[i]],
+                    q_cat=q_cat[qo[i] : qo[i + 1]], sel=sel.view(m, -1) if sparse else None,
+                    cnt=cnt.view(-1), out=o[qo[i] : qo[i + 1]],
+                    latent_rows=self.kvcache.latent_rows(layer_id), kv_fp8=self.kvcache.kv_fp8,
+                    sm_scale=self.sm_scale,
+                    index_keys=self.kvcache.index_k_cache(self._idx_slot[layer_id]) if own else None,
+                    idx_q=inputs.q[qo[i] : qo[i + 1]] if own else None,
+                    idx_w=inputs.w[qo[i] : qo[i + 1]] if own else None,
+                )
         return o
 
     # ----- CUDA graph (decode) ----------------------------------------------------------
@@ -347,7 +392,11 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
         md = batch.attn_metadata
         self._rows_buf[:bs].copy_(get_global_ctx().page_table.index_select(0, table_idx))
         self._kvlen_buf[:bs].copy_(md.kv_len_cpu.to(self.device, non_blocking=True))
-        md.rows = self._rows_buf[:bs]
+        if self.graph_width is None:
+            md.rows = self._rows_buf[:bs]
+        else:
+            # a bucket graph scores and selects over the first graph_width positions of the same staged rows
+            md.rows = self._rows_buf[:bs, : self.graph_width]
         md.kvlen = self._kvlen_buf[:bs]
 
     def prepare_for_capture(self, batch: Batch) -> None:
@@ -363,6 +412,10 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
 
     def prepare_for_replay(self, batch: Batch) -> None:
         assert batch.active_table_idx is not None, "decode batch is missing its page-table rows"
+        if self.graph_width is not None:
+            live = int(batch.attn_metadata.kv_len_cpu.max())  # host pinned tensor: no device sync
+            if live > self.graph_width:
+                raise RuntimeError(f"IDX-WIDTH: live length {live} exceeds the bucket graph width {self.graph_width}")
         self._stage_decode(
             batch, batch.padded_size, batch.active_table_idx.to(torch.int64)
         )

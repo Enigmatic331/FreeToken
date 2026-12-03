@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import weakref
+from dataclasses import dataclass
 
 import torch
 
@@ -147,6 +148,32 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
     return len(reps), list(reps)
 
 
+@dataclass(frozen=True)
+class CpuPlacement:
+    """Explicit worker cores and coordinator core of one executor.
+
+    ``shared`` marks worker cores that other executors (other processes) also use."""
+
+    workers: tuple[int, ...]
+    coordinator: int
+    shared: bool = False
+
+
+def stage_placement(rank: int, world_size: int, requested: int = 0) -> CpuPlacement:
+    """Placement for ``world_size`` executors that run one at a time, as pipeline stages do.
+
+    Each stage gets its own coordinator core (an idle coordinator still polls its doorbell)
+    and every stage's pool uses the same remaining physical cores, so the stage that is
+    running gets the whole socket's memory bandwidth instead of a 1/world_size slice."""
+    reps = physical_core_cpus()
+    if len(reps) < world_size + 2:
+        raise ValueError(f"{len(reps)} physical cores cannot host {world_size} CPU MoE stages")
+    workers = reps[: len(reps) - world_size]
+    if requested > 0:
+        workers = workers[:requested]
+    return CpuPlacement(tuple(workers), reps[len(reps) - world_size + rank], shared=world_size > 1)
+
+
 def _format_label(name: str, opts: tuple) -> str:
     """One format instance as the startup log names it, e.g. ``gguf(gate_up=IQ2_XXS, down=IQ4_NL)``."""
     if name in ("gguf", "gguf_scaled"):
@@ -174,6 +201,7 @@ class CpuMoeExecutor:
         swiglu_alpha: float = 1.702,
         swiglu_limit: float | None = None,
         layer_formats: list[tuple[str, dict[str, int]]] | None = None,
+        placement: "CpuPlacement | None" = None,
     ) -> None:
         from freetoken.kernel import _cpu_moe
         from freetoken.moe.legacy_format import canonical_role
@@ -277,9 +305,13 @@ class CpuMoeExecutor:
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
-        nthreads, core_ids = resolve_threads_and_affinity(num_threads)
-        coord_core = -1
-        if self._flag_sync and num_threads == 0 and nthreads > 2:
+        if placement is not None:
+            nthreads, core_ids = len(placement.workers), list(placement.workers)
+            coord_core = placement.coordinator if self._flag_sync else -1
+        else:
+            nthreads, core_ids = resolve_threads_and_affinity(num_threads)
+            coord_core = -1
+        if placement is None and self._flag_sync and num_threads == 0 and nthreads > 2:
             # Auto sizing: give the coordinator the last physical core instead of
             # oversubscribing (workers drop from N to N-1).
             coord_core = core_ids[-1]
@@ -320,8 +352,34 @@ class CpuMoeExecutor:
         self.num_threads = nthreads
         self.core_ids = core_ids
         self.isa = self._ext.isa_name()
-        self.spin_wait = _spin_wait_ok(core_ids, coord_core)
+        # Pools that share worker cores with other processes must park between tasks: a
+        # spinning idle pool would time-slice against the pool that owns the cores now.
+        self.spin_wait = _spin_wait_ok(core_ids, coord_core) and (placement is None or not placement.shared)
         self._ext.set_spin_wait(self.spin_wait)
+        # FREETOKEN_CPU_MOE_STAGE_SPIN_US: shared (pipeline-stage) pools spin between their own
+        # stage's layer tasks for up to this window and park after the stage's last layer.
+        self.stage_spin_us = 0
+        if placement is not None and placement.shared:
+            self.stage_spin_us = int(os.getenv("FREETOKEN_CPU_MOE_STAGE_SPIN_US", "0"))
+        if self.stage_spin_us > 0:
+            self._ext.set_stage_spin_us(self.stage_spin_us)
+        # FREETOKEN_CPU_MOE_WARM_WAIT_US: shared pools wait in MWAITX between their own stage's
+        # layer tasks (keeping the worker clocks up) and park after the stage's last layer.
+        self.warm_wait_us = 0
+        if placement is not None and placement.shared:
+            self.warm_wait_us = int(os.getenv("FREETOKEN_CPU_MOE_WARM_WAIT_US", "0"))
+        if self.warm_wait_us > 0:
+            self._ext.set_warm_wait_us(self.warm_wait_us)
+            logger.info(f"CPU MoE stage warm wait: {self.warm_wait_us} us")
+        # FREETOKEN_CPU_MOE_MULTIROW=1: multi-token tasks read each expert's weights once (bit-identical results).
+        cpu_prefill = int(os.getenv("FREETOKEN_MOE_CPU_PREFILL_TOKENS", "0")) > 0
+        self.multirow = os.getenv("FREETOKEN_CPU_MOE_MULTIROW", "1" if cpu_prefill else "0") == "1"
+        if self.multirow:
+            self._ext.set_multirow(True)
+        # FREETOKEN_CPU_MOE_TASK_TIMING=<n>: record up to n submit->complete task timings for A/Bs.
+        timing = int(os.getenv("FREETOKEN_CPU_MOE_TASK_TIMING", "0"))
+        if timing > 0:
+            self._ext.set_task_timing(timing)
 
         spare = len(physical_core_cpus()) - nthreads - (1 if coord_core >= 0 else 0) - 1
         clamp = max(1, min(torch.get_num_threads(), spare))

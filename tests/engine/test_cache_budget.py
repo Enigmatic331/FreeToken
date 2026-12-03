@@ -380,6 +380,12 @@ def test_guard_passes_when_size_covers_one_expert_per_layer():
     _require_offload_cache_size(cache_size=128, num_experts=128)  # no raise
 
 
+def test_guard_allows_sub_expert_cache_for_hybrid_overflow():
+    from freetoken.engine.engine import _require_offload_cache_size
+
+    _require_offload_cache_size(cache_size=1, num_experts=128, decode_target="hybrid")
+
+
 def test_guard_raises_actionable_error_when_too_small():
     from freetoken.engine.engine import _require_offload_cache_size
 
@@ -562,6 +568,9 @@ def test_moe_pool_flags_and_decode_batch_clamp():
             "--moe-cache-scope", "per-layer", "--moe-cache-split", "profile:/p.json",
         ])
         assert (args.moe_cache_mem, args.moe_cache_scope, args.moe_cache_split) == (3 << 29, "per-layer", "profile:/p.json")
+
+        stats_args, _ = parse_args(["--model", "/models/anon", "--moe-collect-stats"])
+        assert stats_args.moe_collect_stats is True
         for bad in (["--moe-cache-mem", "12"], ["--moe-cache-mem", "1GiB", "--moe-cache-size", "512"]):
             with pytest.raises(SystemExit):
                 parse_args(["--model", "/models/anon", *bad])
@@ -573,3 +582,29 @@ def test_moe_pool_flags_and_decode_batch_clamp():
     )
     _clamp_decode_batch_to_pools(config, [12, 16, 9])
     assert (config.max_running_req, config.cuda_graph_max_bs, config.cuda_graph_bs) == (2, 2, [1, 2])
+
+
+def test_decode_pacer_bursts_then_holds_the_sustained_rate():
+    from freetoken.engine.pacing import DecodePacer
+
+    t = [0.0]
+    pacer = DecodePacer(8.0, 60.0, clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s))
+    step = 1 / 10.0  # the unpaced engine would run at 10 tok/s
+    times = []
+    for _ in range(6000):
+        pacer.wait(1)
+        times.append(t[0])
+        t[0] += step
+    # the first ~97 s run unpaced: level 0 -> 8 tok/s at 10 tok/s takes tau*ln(5)
+    burst = next(i for i in range(1, len(times)) if times[i] - times[i - 1] > step + 1e-9)
+    assert 900 <= burst <= 1000, burst
+    # then the long-run rate settles at the cap
+    tail = times[-1000:]
+    assert abs((len(tail) - 1) / (tail[-1] - tail[0]) - 8.0) < 0.05
+    # after an idle gap the bucket drains and a new burst runs at full speed
+    t[0] += 600
+    before = pacer.slept
+    for _ in range(200):
+        pacer.wait(1)
+        t[0] += step
+    assert pacer.slept == before

@@ -65,6 +65,38 @@ def test_mla_and_dsa_rebuild_from_config_and_unit_bytes():
     assert dsa.unit_bytes() == (layers * latent * 2 + n_idx * idx_dim * 2, 0)
 
 
+def test_packed_mla_row_rebuild_and_cost_model_lockstep():
+    from types import SimpleNamespace
+
+    from freetoken.kvcache.base import spec_kv_bytes_per_token
+    from freetoken.kvcache.dsa_pool import DSAKVCache
+    from freetoken.models.config import KVCacheGroupSpec
+
+    latent, row_bytes, layers, idx_dim, n_idx = 576, 656, 3, 128, 2
+    pool = DSAKVCache(
+        latent_dim=latent, num_layers=layers, num_pages=8, page_size=1,
+        dtype=torch.bfloat16, device=torch.device("cpu"),
+        index_head_dim=idx_dim, num_index_layers=n_idx, kv_row_bytes=row_bytes,
+    )
+    assert pool.latent_rows(0).shape == (8, row_bytes)
+    assert pool.latent_rows(0).dtype == torch.uint8 and pool.kv_fp8
+    expected = layers * row_bytes + n_idx * idx_dim * 2
+    assert pool.unit_bytes() == (expected, 0)
+    pool.rebuild_from_config(config=None, num_pages=20)
+    assert pool.latent_rows(2).shape == (21, row_bytes)
+    assert pool.index_k_cache(1).shape == (21, idx_dim)
+    assert pool.unit_bytes() == (expected, 0)
+
+    spec = KVCacheGroupSpec(
+        name="full", layer_ids=tuple(range(layers)), num_kv_heads=1,
+        head_dim=latent, sliding_window=None, mla=True,
+        index_head_dim=idx_dim, num_index_layers=n_idx,
+        kv_row_bytes=row_bytes,
+    )
+    cfg = SimpleNamespace(tp_info=SimpleNamespace(size=1), dtype=torch.bfloat16)
+    assert spec_kv_bytes_per_token(spec, cfg) == expected
+
+
 def _hybrid_groups():
     from freetoken.models.config import KVCacheGroupSpec
 

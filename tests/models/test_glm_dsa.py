@@ -227,6 +227,50 @@ def test_splitk_matches_single_program():
     assert (o_single.float() - o_split.float()).abs().max().item() < 1e-2
 
 
+def test_fp8_latent_store_and_attention_match_dequantized_reference():
+    from freetoken.kernel.triton.glm_dsa_sparse import glm_dsa_sparse_attn
+    from freetoken.kernel.triton.glm_mla_fp8 import glm_fp8_row_bytes, glm_store_latent_fp8
+
+    torch.manual_seed(17)
+    n, h, dv, dr, k = 277, 16, 512, 64, 192
+    c = (torch.randn(n, dv, device="cuda", dtype=torch.bfloat16) * 0.6).contiguous()
+    rope = (torch.randn(n, dr, device="cuda", dtype=torch.bfloat16) * 0.3).contiguous()
+    pool = torch.empty(n, glm_fp8_row_bytes(dv, dr), dtype=torch.uint8, device="cuda")
+    rows = torch.randperm(n, device="cuda", dtype=torch.int64)
+    glm_store_latent_fp8(c, rope, rows, pool)
+
+    # Decode the stored bytes with torch. This is intentionally independent of the
+    # attention kernel's device-side decoder.
+    codes = pool[:, :dv].contiguous().view(torch.float8_e4m3fn).float()
+    scales = pool[:, dv : dv + (dv // 128) * 4].contiguous().view(torch.float32)
+    c_deq = codes * scales.repeat_interleave(128, dim=1)
+    rope_deq = pool[:, dv + (dv // 128) * 4 :].contiguous().view(torch.bfloat16).float()
+    expected = torch.cat([c_deq, rope_deq], dim=1)
+
+    expected_rows = torch.empty(n, dv + dr, device="cuda")
+    expected_rows[rows] = torch.cat([c.float(), rope.float()], dim=1)
+    assert torch.equal(expected[:, dv:].to(torch.bfloat16), expected_rows[:, dv:].to(torch.bfloat16))
+    assert (expected[:, :dv] - expected_rows[:, :dv]).abs().mean() < 0.02
+
+    selected = torch.randperm(n, device="cuda")[:k].to(torch.int32).view(1, 1, k)
+    q = torch.randn(1, 1, h, dv + dr, device="cuda", dtype=torch.bfloat16)
+    count = torch.tensor([[k]], dtype=torch.int32, device="cuda")
+    out = glm_dsa_sparse_attn(
+        q, pool, selected, 0.05, counts=count, d_v=dv, kv_fp8=True,
+        force_splits=0,
+    )
+    picked = expected[selected.view(-1).long()]
+    score = (q[0, 0].float() @ picked.T) * 0.05
+    ref = score.softmax(-1) @ picked[:, :dv]
+    assert (out[0, 0].float() - ref).abs().max() < 2e-2
+
+    split = glm_dsa_sparse_attn(
+        q, pool, selected, 0.05, counts=count, d_v=dv, kv_fp8=True,
+        force_splits=8,
+    )
+    assert (split.float() - out.float()).abs().max() < 1e-2
+
+
 def _make_backend(dsa: bool, latent=80, dv=64, idx_dim=32, idx_heads=16, topk=64, pages=400):
     """Minimal ctx + pool + DSAAttnBackend (no engine)."""
     from types import SimpleNamespace
@@ -250,7 +294,14 @@ def _make_backend(dsa: bool, latent=80, dv=64, idx_dim=32, idx_heads=16, topk=64
         index_topk=topk, index_head_dim=idx_dim,
         indexer_types=("full", "shared"),
     )
-    cfg = SimpleNamespace(glm_dsa_args=args, num_qo_heads=8, attn_sm_scale=None, num_layers=2)
+    spec = SimpleNamespace(
+        layer_ids=(0, 1), index_head_dim=idx_dim if dsa else 0,
+        num_index_layers=1 if dsa else 0,
+    )
+    cfg = SimpleNamespace(
+        glm_dsa_args=args, num_qo_heads=8, attn_sm_scale=None, num_layers=2,
+        kv_cache_group_specs=lambda: (spec,),
+    )
     return DSAAttnBackend(cfg), ctx
 
 

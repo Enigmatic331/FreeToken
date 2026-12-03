@@ -423,7 +423,13 @@ def load_expert_banks(
             from freetoken.models.gguf.experts import load_gguf_expert_banks
 
             # each layer keeps its own ggml types, so the banks come from the file, not from one method's layout
-            return load_gguf_expert_banks(model_path, model_config.num_moe_layers, first_layer=model_config.first_k_dense_replace, dummy=dummy, device=device if resident else None)
+            local_ids = getattr(model_config, "local_layer_ids", None)
+            first_layer = (
+                max(model_config.first_k_dense_replace, local_ids[0])
+                if local_ids
+                else model_config.first_k_dense_replace
+            )
+            return load_gguf_expert_banks(model_path, model_config.num_moe_layers, first_layer=first_layer, dummy=dummy, device=device if resident else None)
         if method is None:
             raise ValueError("the experts of a raw checkpoint are packed by the offload layers' MoE quant method; pass method=")
         return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)

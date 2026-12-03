@@ -80,13 +80,27 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
     return MHAKVCache
 
 
-def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dtype):
+def create_kv_pool(
+    config,
+    num_pages: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    expert_worker: bool = False,
+):
     """Build the engine's KV pool for ``num_pages`` USABLE pages (the dummy page and every
     secondary tier -- window pool, index slab, state rings -- are derived here or inside
     the pool). Single factory entry for all pool families, DSV4 included."""
     from .dsv4.v4_cost_model import _dsv4_pool_sizes
     from .hybrid_swa_pool import _naive_swa_num_tokens, _swa_paged_num_tokens
     from .dsv4.v4_pool import DSV4PagedKVCache
+
+    if expert_worker:
+        from .expert_worker_pool import ExpertWorkerKVCache
+
+        return ExpertWorkerKVCache(
+            num_pages + 1, config.page_size, device=device, dtype=dtype
+        )
 
     model_config = config.model_config
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
@@ -177,6 +191,10 @@ def create_kvcache_pool(
             f"{[s.name for s in kv_specs]}"
         )
         layer_ids = kv_specs[0].layer_ids
+    elif len(kv_specs) == 1 and kv_specs[0].layer_ids != tuple(range(model_config.num_layers)):
+        # Pipeline stages (and any future rank-local owner) retain global layer
+        # ids at call sites while allocating slabs for local layers only.
+        layer_ids = kv_specs[0].layer_ids
 
     # Latent-KV MLA / GQA block-sparse models declare their geometry on the single
     # paged spec; the same spec fields drive the KV cost model, so the factory and
@@ -243,6 +261,7 @@ def create_kvcache_pool(
                 device=device,
                 index_head_dim=spec.index_head_dim,
                 num_index_layers=spec.num_index_layers,
+                kv_row_bytes=spec.kv_row_bytes,
                 layer_ids=layer_ids,
             )
             if spec.index_ratio > 1:
@@ -262,6 +281,7 @@ def create_kvcache_pool(
             page_size=page_size,
             dtype=dtype,
             device=device,
+            kv_row_bytes=spec.kv_row_bytes,
             layer_ids=layer_ids,
         )
 

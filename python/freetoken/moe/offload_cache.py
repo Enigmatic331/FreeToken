@@ -13,6 +13,13 @@ from flashlib.kernels.slot_cache import N_STATS, Stat
 # (kept for A/B profiling). Falls back to per-bank automatically if a bank's row bytes or
 # base address are not 16-byte aligned.
 _FUSED_COPY = os.getenv("FREETOKEN_FUSED_COPY", "1").strip().lower() not in {"0", "false", "no", "off"}
+# FREETOKEN_MOE_SPARSE_PREFILL=0 restores whole-layer staging for every non-overlap prefill (A/B).
+_SPARSE_PREFILL = os.environ.get("FREETOKEN_MOE_SPARSE_PREFILL", "1") != "0"
+# FREETOKEN_MOE_PREFILL_ROUTE_TRACE=<dir> logs tokens-per-expert of every sparse prefill layer (diagnostic).
+_PREFILL_ROUTE_TRACE = os.environ.get("FREETOKEN_MOE_PREFILL_ROUTE_TRACE") or None
+# FREETOKEN_MOE_NO_PREFILL_STAGING=1 (diagnostic) accepts a slot cache smaller than one staged layer, as on an
+# expert-parallel backbone; every prefill must then take the CPU short-prefill path or it fails before staging.
+_NO_PREFILL_STAGING = os.environ.get("FREETOKEN_MOE_NO_PREFILL_STAGING", "0") == "1"
 
 # cudaMemcpyBatchAsync silently degrades to a SYNCHRONOUS copy when a batch mixes
 # large entries with sub-~256KB entries on registered host memory (H100 + CUDA 13.0,
@@ -158,6 +165,22 @@ class OffloadMoeCache:
     # pcie_bw / cpu_bw ratio so the PCIe fetch and the CPU overflow GEMV take equal
     # time (perfect overlap): fetched : cpu = pcie : cpu - pcie.
     hybrid_fetch_fraction: list[float] | None = None
+    # hybrid only: admit the capped misses off the critical path. Every miss is computed on the
+    # CPU this step and the admitted rows are copied on a side stream (copy_missing_async), so
+    # PCIe overlaps the CPU GEMV and, under pipeline stages, the other stages' turns.
+    hybrid_async: bool = False
+    # hybrid_async only: start each layer's admission copy after its CPU experts finish
+    hybrid_async_defer: bool = False
+    # hybrid_async only: snapshot layer plans, then launch the stage's copies in its pipeline idle window
+    hybrid_async_idle: bool = False
+    # grid width per bank for idle-window copies; 0 keeps the inline-copy width
+    hybrid_async_idle_blocks: int = 0
+    # Sparse prefill copies up to this many of each layer's most-routed staged experts into the
+    # layer's pool (past the staging area), so decode starts warm (FREETOKEN_MOE_PREFILL_PROMOTE).
+    prefill_promote: int = 0
+    # Hybrid prefills of at most this many tokens compute every routed expert on the CPU pool instead of staging it
+    # (Q17, FREETOKEN_MOE_CPU_PREFILL_TOKENS; the control file may lower it, never above the executor's max_tokens).
+    cpu_prefill_tokens: int = 0
     # bank layout from the expert kernel (a BankSpec per role); when given it replaces the _BANK_SCHEMAS lookup and the slot cap comes from max_slots
     layout: dict | None = None
     max_slots: int | None = None
@@ -242,6 +265,30 @@ class OffloadMoeCache:
         self.expert_recency = torch.full(
             (self.num_layers, self.num_experts), -1, dtype=torch.int64, device=self.device
         )
+        # Optional graph-safe admission filter: last step where an expert missed.
+        # Kept separate from expert_recency because hits must not qualify a later
+        # first miss as a repeat miss.
+        self.expert_miss_recency = torch.full(
+            (self.num_layers, self.num_experts), -1, dtype=torch.int64, device=self.device
+        )
+        # Per-layer invocation clock for the repeat-miss admission filter.  The
+        # general cache ``step`` advances once for every local MoE layer, so it
+        # cannot express a window in generated-token steps without depending on
+        # pipeline placement.  Each layer advances this clock exactly once per
+        # decode token instead.
+        self.expert_layer_step = torch.zeros(
+            self.num_layers, dtype=torch.int64, device=self.device
+        )
+        # Device scalar so a captured decode graph reads the current policy at
+        # replay time.  Zero preserves the ordinary admit-on-first-miss policy;
+        # a positive value requires a second miss within that many per-layer
+        # decode steps.  The diagnostics control file may change it live.
+        self.hybrid_admit_window = torch.full(
+            (),
+            max(0, int(os.getenv("FREETOKEN_HYBRID_ADMIT_SECOND_MISS_WINDOW", "0"))),
+            dtype=torch.int64,
+            device=self.device,
+        )
         # Host source banks (one [num_experts, ...] tensor per layer, so layers can
         # carry independent host attributes -- see layer_residency) and their GPU
         # slot caches, keyed by the format's bank schema (attached by
@@ -295,6 +342,15 @@ class OffloadMoeCache:
         self.decode_freq = torch.zeros(
             (self.num_layers, self.num_experts), dtype=torch.int64, device=self.device
         )
+        # hybrid_async state: the side copy stream and per-layer snapshots of the copy plan,
+        # which the next layer's ensure kernel would otherwise overwrite. The model joins the
+        # side stream once at the end of its forward (drain_async_copies), so the next step
+        # never reads a slot whose copy is still landing.
+        self._async_stream: torch.cuda.Stream | None = None
+        self._async_plans: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * self.num_layers
+        # Opt-in batch-1 decode route ring [steps, num_layers, top_k] (route_trace.py owns it).
+        self.route_trace: torch.Tensor | None = None
+        self.route_trace_pos = 0
         # (per-layer sources, cache) per bank, in schema order. Every piece of cache
         # machinery that moves bank bytes (copy_missing, the prefill double buffers,
         # the pool and staging views) iterates this list, so the slot cache is bank-count agnostic.
@@ -412,6 +468,8 @@ class OffloadMoeCache:
             else:
                 self._inval.append(idx.to(self.device))
         self._stage_dirty = [False, False]
+        # bytes per bank written into each staging buffer since its last zeroing (release_prefill_layer)
+        self._stage_dirty_bytes = [[0] * max(len(self.banks), 1) for _ in range(2)]
         if not self.banks:
             self._pool_bank_views, self._stage_views, self._stage_tails = [], [], []
             return
@@ -546,7 +604,12 @@ class OffloadMoeCache:
         ]
         self._alloc_banks()
         if not self._stage_fits(1):
-            raise ValueError(f"MoE cache of {self.cache_size} slots cannot stage one whole layer of experts")
+            if not _NO_PREFILL_STAGING:
+                raise ValueError(f"MoE cache of {self.cache_size} slots cannot stage one whole layer of experts")
+            logger.warning(
+                f"FREETOKEN_MOE_NO_PREFILL_STAGING: {self.cache_size} slots cannot stage one whole layer; "
+                "only CPU short prefills (FREETOKEN_MOE_CPU_PREFILL_TOKENS) can run"
+            )
         if self.prefill_overlap and not self._stage_fits(2):
             logger.warning("Disabling MoE prefill overlap: the slot cache cannot hold two whole layers of experts")
             self.prefill_overlap = False
@@ -653,13 +716,16 @@ class OffloadMoeCache:
     def validate_rebuild(self, cache_size: int, pool_sizes: list[int] | None = None) -> None:
         """Pure geometry validation of a rebuild target (no GPU side effects).
 
-        Raises ``ValueError`` if ``cache_size`` is below the ``num_experts`` floor or
+        Raises ``ValueError`` if ``cache_size`` is below the decode target's floor or
         a pool is above the expert kernel's slot cap, or the bank byte segments cannot stage one layer. Called by :meth:`rebuild` and by the engine's
         pre-teardown check, so an invalid target rejects with the old cache intact
         (no destructive free first).
         """
-        if cache_size < self.num_experts:
-            raise ValueError(f"cache_size {cache_size} < num_experts {self.num_experts}")
+        minimum = 1 if self.decode_target == "hybrid" else self.num_experts
+        if cache_size < minimum:
+            raise ValueError(
+                f"cache_size {cache_size} < minimum {minimum} for decode_target={self.decode_target!r}"
+            )
         # decode kernels see one pool's slots, so the cap applies per pool
         largest = cache_size if pool_sizes is None else max(pool_sizes)
         what = f"moe_cache_size={cache_size}" if largest == cache_size else f"a MoE slot pool of {largest} slots"
@@ -676,7 +742,7 @@ class OffloadMoeCache:
             )
         if self._raw_banks and pool_sizes is not None:
             for k, stage in enumerate(self._stage_bytes):
-                if self._bank_bytes(k, pool_sizes) < stage:
+                if self._bank_bytes(k, pool_sizes) < stage and not _NO_PREFILL_STAGING:
                     raise ValueError(f"moe_cache_size={cache_size} cannot stage one whole layer of experts")
 
     def rebuild(self, cache_size: int, pool_sizes: list[int] | None = None) -> None:
@@ -727,6 +793,8 @@ class OffloadMoeCache:
         self.num_indices.zero_()
         self.num_missing_full.zero_()
         self.expert_recency.fill_(-1)
+        self.expert_miss_recency.fill_(-1)
+        self.expert_layer_step.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
@@ -785,6 +853,10 @@ class OffloadMoeCache:
     def is_cpu_layer(self, layer_id: int) -> bool:
         """Whether ``layer_id`` decodes on the CPU executor (vs the GPU offload path)."""
         return layer_id in self.cpu_layer_ids
+
+    def can_stage_prefill(self) -> bool:
+        """Whether the slot cache holds one staged layer (False only under FREETOKEN_MOE_NO_PREFILL_STAGING)."""
+        return not self.banks or self._stage_fits(1)
 
     def is_unpinned_layer(self, layer_id: int) -> bool:
         """Whether ``layer_id``'s host banks have no device address (LOCKED/PAGEABLE): the GPU slot-gather paths cannot serve it.
@@ -848,6 +920,7 @@ class OffloadMoeCache:
         # ensure_experts evicts them first.
         self.usage[slots] = 0
         self._stage_dirty[buffer_id] = True
+        self._stage_dirty_bytes[buffer_id] = list(self._stage_bytes)
         # the pad may hold rows of a wider layout or of a pool
         for tail in self._stage_tails[self.layer_layout[layer_id]][buffer_id]:
             tail.zero_()
@@ -1050,9 +1123,10 @@ class OffloadMoeCache:
             for b in range(2):
                 if self._stage_dirty[b]:
                     # staged rows left there may be shifted or of another quant, and kernels still read them: MMQ past a slot's last row, weight-0 routes on slot 0
-                    for (_, cache), stage in zip(self.banks, self._stage_bytes):
-                        cache.view(-1).view(torch.uint8)[b * stage : (b + 1) * stage].zero_()
+                    for (_, cache), stage, dirty in zip(self.banks, self._stage_bytes, self._stage_dirty_bytes[b]):
+                        cache.view(-1).view(torch.uint8)[b * stage : b * stage + min(dirty, stage)].zero_()
                     self._stage_dirty[b] = False
+                    self._stage_dirty_bytes[b] = [0] * len(self._stage_dirty_bytes[b])
         if not self.prefill_overlap:
             return
         buffer_id = layer_id % 2
@@ -1062,6 +1136,13 @@ class OffloadMoeCache:
             self.prefill_release_events[buffer_id].record(torch.cuda.current_stream(self.device))
             self._prefill_buffer_has_release_event[buffer_id] = True
         self._prefill_buffer_released[buffer_id] = True
+
+    def trace_routes(self, layer_id: int, expert_ids: torch.Tensor) -> None:
+        """Record one batch-1 decode step's raw expert ids, before ensure rewrites them to slots."""
+        trace = self.route_trace
+        if trace is None or expert_ids.numel() != trace.shape[2] or self.route_trace_pos >= trace.shape[0]:
+            return
+        trace[self.route_trace_pos, layer_id].copy_(expert_ids.view(-1))
 
     def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor) -> None:
         from freetoken.moe.offload_kernels import ensure_experts
@@ -1092,7 +1173,7 @@ class OffloadMoeCache:
 
         if self.collect_decode_freq:
             ids = expert_ids.reshape(-1).long()
-            self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
+            self.decode_freq[layer_id].scatter_add_(0, ids.clamp(min=0), (ids >= 0).long())
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         fraction = self.hybrid_fetch_fraction[layer_id] if self.hybrid_fetch_fraction is not None else 0.0
@@ -1101,17 +1182,150 @@ class OffloadMoeCache:
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
 
+        self.drain_async_copies()
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
         materialize_layer(self, layer_id)
 
+    @property
+    def sparse_prefill(self) -> bool:
+        """Whether a non-overlap prefill stages only the routed experts (``materialize_routed``)."""
+        return len(self.pool_sizes) > 1 and not self.prefill_overlap and _SPARSE_PREFILL
+
+    def materialize_routed(self, layer_id: int, expert_ids: torch.Tensor) -> torch.Tensor:
+        """Stage only the experts ``expert_ids`` routes to, packed into rows ``[0, n)`` of
+        staging buffer 0, and return ``expert_ids`` remapped to those rows.
+
+        A short prefill routes to few of a layer's experts, so staging all of them streams the
+        whole bank and invalidates every pool slot under the buffer. Only slots overlapping
+        the ``n`` packed rows are invalidated here, so most of the decode cache survives."""
+        assert layer_id not in self._unpinned_layers, "a pageable layer only stages whole"
+        self.drain_async_copies()
+        E = self.num_experts
+        flat = expert_ids.reshape(-1).long()
+        valid = flat >= 0
+        if _PREFILL_ROUTE_TRACE:
+            self._log_prefill_routes(layer_id, flat, expert_ids.shape[0])
+        counts = (
+            torch.bincount(flat[valid], minlength=E)
+            if self.prefill_promote > 0
+            else None
+        )
+        active = torch.zeros(E, dtype=torch.int64, device=self.device)
+        active[flat[valid]] = 1
+        n = int(active.sum())  # prefill only: one host read per MoE layer
+        order = torch.argsort(1 - active, stable=True).to(torch.int32)
+        self._invalidate_staged_rows(layer_id, n)
+        self.evict_slots[:n].copy_(torch.arange(n, dtype=torch.int32, device=self.device))
+        self.src_indices[:n].copy_(order[:n])
+        self.num_indices.fill_(n)
+        self._pending_src_layer = layer_id
+        self._pending_whole_layer = True
+        self._staged = (layer_id, order[:n].clone(), counts) if counts is not None else None
+        rows = torch.cumsum(active, 0) - 1
+        remapped = torch.zeros_like(flat, dtype=torch.int32)
+        remapped[valid] = rows[flat[valid]].to(torch.int32)
+        return remapped.view_as(expert_ids)
+
+    def promote_staged(self, layer_id: int) -> int:
+        """Copy up to ``prefill_promote`` of ``layer_id``'s most-routed staged experts (ties: lowest id)
+        from staging buffer 0 into the layer's pool, so decode starts with them resident.
+
+        Only pool slots past the staging area are used, so later layers' staging cannot overwrite them;
+        experts already resident are skipped. Victims: empty slots first, then least recently used.
+        Returns how many experts were promoted."""
+        staged = self.__dict__.get("_staged")
+        if self.prefill_promote <= 0 or staged is None or staged[0] != layer_id or not self._copy_fused_ok:
+            return 0
+        self._staged = None
+        _, order, counts = staged
+        pool = self.pool_of_layer[layer_id]
+        stable, size = self._pool_stable_from[pool], self.pool_sizes[pool]
+        if stable >= size or order.numel() == 0:
+            return 0
+        E = self.num_experts
+        experts = order.long()
+        resident = self.slot_for_id[layer_id][experts] >= 0
+        score = torch.where(resident, torch.full_like(experts, -1), counts[experts] * E + (E - 1 - experts))
+        k = min(self.prefill_promote, size - stable, int((~resident).sum()))  # prefill only: one host read
+        if k <= 0:
+            return 0
+        rows = torch.argsort(score, descending=True, stable=True)[:k]
+        id_of_slot, usage = self.pool_state(layer_id)
+        occupied = (id_of_slot[stable:] >= 0).to(torch.int64)
+        slots = stable + torch.argsort(occupied * (1 << 40) + usage[stable:], stable=True)[:k]
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        # staging buffer 0 starts at every bank's base, so the banks' base pointers address its rows
+        fast_index_copy_multi_jit(
+            self._copy_dst_ptrs_pool[pool],
+            self._copy_dst_ptrs,
+            self._copy_feat_bytes[self.layer_layout[layer_id]],
+            slots.to(torch.int32),
+            rows.to(torch.int32),
+            torch.full((1,), k, dtype=torch.int64, device=self.device),
+            blocks_per_bank=64,
+        )
+        old = id_of_slot[slots]
+        self.slot_for_id.view(-1)[old[old >= 0].long()] = -1
+        promoted = experts[rows]
+        id_of_slot[slots] = (layer_id * E + promoted).to(torch.int32)
+        self.slot_for_id[layer_id][promoted] = slots.to(torch.int32)
+        usage[slots] = self.step
+        return k
+
+    def log_prefill_routes(self, layer_id: int, expert_ids: torch.Tensor) -> None:
+        """Prefill route capture for paths that stage nothing (CPU prefill); see FREETOKEN_MOE_PREFILL_ROUTE_TRACE."""
+        if _PREFILL_ROUTE_TRACE:
+            self._log_prefill_routes(layer_id, expert_ids.reshape(-1).long(), expert_ids.shape[0])
+
+    def _log_prefill_routes(self, layer_id: int, flat: torch.Tensor, num_tokens: int) -> None:
+        import numpy as np
+
+        log = self.__dict__.setdefault("_prefill_route_log", [])
+        if len(log) >= int(os.environ.get("FREETOKEN_MOE_PREFILL_ROUTE_TRACE_MAX", "800")):
+            return  # enough for the tokens-per-expert distribution; stop paying the per-layer sync
+        counts = torch.bincount(flat[flat >= 0], minlength=self.num_experts).to(torch.int32).cpu().numpy()
+        log.append((layer_id, num_tokens, counts))
+        if len(log) % 25 == 0:
+            np.savez(
+                os.path.join(_PREFILL_ROUTE_TRACE, f"prefill-routes-{os.getpid()}.npz"),
+                layer=np.asarray([r[0] for r in log], dtype=np.int32),
+                tokens=np.asarray([r[1] for r in log], dtype=np.int32),
+                counts=np.stack([r[2] for r in log]),
+            )
+
+    def _invalidate_staged_rows(self, layer_id: int, n: int) -> None:
+        """Invalidate the pool slots overlapping the first ``n`` rows of staging buffer 0."""
+        g = self.layer_layout[layer_id]
+        mask = torch.zeros(self.cache_size, dtype=torch.bool)
+        for k in range(len(self.banks)):
+            hi = n * self._row_bytes[g][k]
+            self._stage_dirty_bytes[0][k] = max(self._stage_dirty_bytes[0][k], hi)
+            for p, (base, s) in enumerate(zip(self.pool_bases, self.pool_sizes)):
+                row = self._row_bytes[self._pool_layout(p)][k]
+                off = self._pool_offsets[k][p]
+                if not row or hi <= off:
+                    continue
+                mask[base : base + min(-(-(hi - off) // row), s)] = True
+        slots = mask.nonzero().flatten().to(self.device)
+        old_ids = self.id_of_slot[slots]
+        self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
+        self.id_of_slot[slots] = -1
+        self.usage[slots] = 0
+        self._stage_dirty[0] = True
+
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
 
+        self.drain_async_copies()
         reset_cache(self)
-        # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
-        # it here so a new sequence starts with cold hybrid fetch priorities.
+        # These tensors are not cache_size-shaped, so reset_cache leaves them
+        # alone.  Wipe all routing/admission history so a new deterministic
+        # request starts genuinely cold.
         self.expert_recency.fill_(-1)
+        self.expert_miss_recency.fill_(-1)
+        self.expert_layer_step.zero_()
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
@@ -1186,6 +1400,51 @@ class OffloadMoeCache:
             })
         return {"per_layer": per_layer}
 
+    def decode_copy_stats(self) -> dict:
+        """Exact logical expert bytes scheduled by decode cache fills.
+
+        PCIe/NVML throughput counters are rate samples, not copy-plan byte
+        counters, and GPU-initiated reads can include link/accounting overhead.
+        Derive the authoritative payload from the same per-layer miss/fetch
+        counters that feed ``num_indices`` and the registered bank row widths.
+        This is a cumulative diagnostic read: callers should diff snapshots for
+        a bounded request/window, just like :meth:`decode_miss_stats`.
+        """
+        if not self.banks:
+            return {
+                "steps": 0,
+                "rows": 0,
+                "bytes": 0,
+                "bytes_per_step": 0.0,
+            }
+        if self.decode_target == "hybrid":
+            rows = self.stat_fetched_layer.tolist()
+            steps = self.stat_steps_layer.tolist()
+        else:
+            cols = self.lru_stats.t().tolist()
+            rows = cols[Stat.MISS]
+            steps = cols[Stat.CALLS]
+        total_rows = sum(int(n) for n in rows)
+        total_bytes = sum(
+            int(n) * sum(self._row_bytes[self.layer_layout[layer_id]])
+            for layer_id, n in enumerate(rows)
+        )
+        nonzero_steps = [int(n) for n in steps if n]
+        # Every served decode step calls every local MoE layer once. Keep this
+        # loud if a future model violates that contract instead of reporting a
+        # plausible but incorrectly normalized byte rate.
+        if nonzero_steps and len(set(nonzero_steps)) != 1:
+            raise RuntimeError(
+                f"MoE layers have unequal decode call counts: {nonzero_steps}"
+            )
+        num_steps = nonzero_steps[0] if nonzero_steps else 0
+        return {
+            "steps": num_steps,
+            "rows": total_rows,
+            "bytes": total_bytes,
+            "bytes_per_step": (total_bytes / num_steps) if num_steps else 0.0,
+        }
+
     def decode_routing_stats(self) -> dict:
         """Per-layer decode routing concentration, for cache-skew analysis.
 
@@ -1217,6 +1476,85 @@ class OffloadMoeCache:
             "oracle_hit_at_slots": oracle_hit,
             "norm_entropy": norm_ent,
         }
+
+    def drain_async_copies(self) -> None:
+        """Order the current stream after every pending admission copy.
+
+        Called at the end of each model forward (a fork/join that CUDA graphs can capture)
+        and before prefill staging or a reset."""
+        if self._async_stream is not None:
+            torch.cuda.current_stream(self.device).wait_stream(self._async_stream)
+
+    def copy_missing_async(self, layer_id: int) -> None:
+        """Run the copy plan the hybrid ensure kernel just staged for ``layer_id`` on a side stream.
+
+        The plan is snapshotted on the current stream first (the next layer's ensure kernel
+        reuses ``evict_slots``/``src_indices``/``num_indices``); the snapshot is rewritten by the
+        next step only after the end-of-forward ``drain_async_copies`` join."""
+        evict, src, num = self._snapshot_async_plan(layer_id)
+        main = torch.cuda.current_stream(self.device)
+        self._async_stream.wait_stream(main)
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        with torch.cuda.stream(self._async_stream):
+            fast_index_copy_multi_jit(
+                self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
+                self._copy_src_ptrs[layer_id],
+                self._copy_feat_bytes[self.layer_layout[layer_id]],
+                evict,
+                src,
+                num,
+                blocks_per_bank=self._copy_blocks_per_bank,
+            )
+
+    def _snapshot_async_plan(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Preserve a layer's ensure plan before the next layer reuses its buffers."""
+        assert self._copy_fused_ok, "async admission needs the fused copy plan"
+        assert self._pending_src_layer == layer_id and not self._pending_whole_layer
+        if self._async_stream is None:
+            self._async_stream = torch.cuda.Stream(device=self.device)
+        plan = self._async_plans[layer_id]
+        if plan is None:
+            n = min(self.evict_slots.numel(), self.num_experts)
+            plan = (torch.empty(n, dtype=torch.int32, device=self.device),
+                    torch.empty(n, dtype=torch.int32, device=self.device),
+                    torch.empty(1, dtype=torch.int64, device=self.device))
+            self._async_plans[layer_id] = plan
+        evict, src, num = plan
+        evict.copy_(self.evict_slots[: evict.numel()])
+        src.copy_(self.src_indices[: src.numel()])
+        num.copy_(self.num_indices)
+        return plan
+
+    def snapshot_admission(self, layer_id: int) -> None:
+        self._snapshot_async_plan(layer_id)
+
+    def launch_idle_admissions(self) -> None:
+        """Launch each saved plan once after its pipeline stage hands off."""
+        assert self._copy_fused_ok, "async admission needs the fused copy plan"
+        if self._async_stream is None:
+            return
+        self._async_stream.wait_stream(torch.cuda.current_stream(self.device))
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        blocks = self.hybrid_async_idle_blocks or self._copy_blocks_per_bank
+        with torch.cuda.stream(self._async_stream):
+            for layer_id, plan in enumerate(self._async_plans):
+                if plan is None:
+                    continue
+                evict, src, num = plan
+                fast_index_copy_multi_jit(
+                    self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
+                    self._copy_src_ptrs[layer_id],
+                    self._copy_feat_bytes[self.layer_layout[layer_id]],
+                    evict,
+                    src,
+                    num,
+                    blocks_per_bank=blocks,
+                )
+                num.zero_()
 
     def copy_missing(self) -> None:
         assert self.banks, "set_bank_sources must register the banks first"

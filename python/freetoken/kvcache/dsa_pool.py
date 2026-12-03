@@ -42,9 +42,16 @@ class MLAKVCache(BaseKVCachePool):
         page_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        kv_row_bytes: int = 0,
         layer_ids: "tuple[int, ...] | None" = None,
     ) -> None:
         self._latent_dim = latent_dim
+        self._kv_row_bytes = int(kv_row_bytes)
+        if self._kv_row_bytes and self._kv_row_bytes >= latent_dim * dtype.itemsize:
+            raise ValueError(
+                f"packed MLA row ({self._kv_row_bytes} B) must be smaller than "
+                f"the ordinary row ({latent_dim * dtype.itemsize} B)"
+            )
         if layer_ids is None:
             self._num_layers = num_layers
             self._layer_index: dict[int, int] | None = None
@@ -61,10 +68,11 @@ class MLAKVCache(BaseKVCachePool):
 
     def _alloc(self, num_pages: int) -> None:
         self._num_pages = num_pages
+        width = self._kv_row_bytes or self._latent_dim
         self._kv_buffer = torch.empty(
-            (1, self._num_layers, num_pages, self._page_size, 1, self._latent_dim),
+            (1, self._num_layers, num_pages, self._page_size, 1, width),
             device=self._device,
-            dtype=self._dtype,
+            dtype=torch.uint8 if self._kv_row_bytes else self._dtype,
         )
 
     # -- views (addressed by GLOBAL layer id; remapped when layer_ids was given) --
@@ -80,7 +88,9 @@ class MLAKVCache(BaseKVCachePool):
 
     def latent_rows(self, layer_id: int) -> torch.Tensor:
         """Row-flat latent view ``[num_pages * page_size, latent_dim]``."""
-        return self._kv_buffer[0, self._local_layer(layer_id)].view(-1, self._latent_dim)
+        return self._kv_buffer[0, self._local_layer(layer_id)].view(
+            -1, self._kv_row_bytes or self._latent_dim
+        )
 
     # -- writes -----------------------------------------------------------------
     def store_kv(
@@ -97,6 +107,11 @@ class MLAKVCache(BaseKVCachePool):
         store.cu (two-width store).
         """
         rows = self.latent_rows(layer_id)
+        if self._kv_row_bytes:
+            from freetoken.kernel.triton.glm_mla_fp8 import glm_store_latent_fp8
+
+            glm_store_latent_fp8(c_kv, k_rope, out_loc, rows)
+            return
         split = rows.shape[1] - k_rope.shape[-1]
         rows[out_loc, :split] = c_kv
         rows[out_loc, split:] = k_rope
@@ -139,6 +154,14 @@ class MLAKVCache(BaseKVCachePool):
         return self._dtype
 
     @property
+    def kv_fp8(self) -> bool:
+        return bool(self._kv_row_bytes)
+
+    @property
+    def kv_row_bytes(self) -> int:
+        return self._kv_row_bytes
+
+    @property
     def num_layers(self) -> int:
         return self._num_layers
 
@@ -157,12 +180,14 @@ class DSAKVCache(MLAKVCache):
         device: torch.device,
         index_head_dim: int,
         num_index_layers: int,
+        kv_row_bytes: int = 0,
         layer_ids: "tuple[int, ...] | None" = None,
     ) -> None:
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
         super().__init__(
             latent_dim, num_layers, num_pages, page_size, dtype, device,
+            kv_row_bytes=kv_row_bytes,
             layer_ids=layer_ids,
         )
 

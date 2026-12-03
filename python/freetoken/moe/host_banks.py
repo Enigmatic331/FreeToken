@@ -24,6 +24,7 @@ import mmap
 import os
 import queue
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
@@ -56,6 +57,11 @@ _DEFAULT_CHUNK = 8 << 20
 
 # Hold the mmaps for the process lifetime; the offload cache reads from these banks forever.
 _LIVE_BUFFERS: list[mmap.mmap] = []
+# FREETOKEN_HOST_BANK_MEMFD=1 backs the lazy mmap banks with memfds so another process of the same user can map (and pin)
+# them through /proc/<pid>/fd/<fd>; the pages are freed when the last mapping goes, so a crash leaks nothing.
+_MEMFD = os.environ.get("FREETOKEN_HOST_BANK_MEMFD", "0") == "1"
+# data_ptr -> memfd bank, for export_bank
+_MEMFD_BANKS: dict[int, "HostBank"] = {}
 
 def _env_born_pinned() -> bool | None:
     """``FREETOKEN_BANK_CUDA_ALLOC`` tri-state: unset -> ``None`` (default applies), else the parsed boolean."""
@@ -83,7 +89,7 @@ class HostBank:
 
     The buffer is rounded up to the O_DIRECT block; ``tensor`` views exactly ``nbytes``. ``backing=None`` follows ``FREETOKEN_BANK_CUDA_ALLOC``."""
 
-    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked")
+    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "fd")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
                  *, backing: str | None = None):
@@ -109,10 +115,20 @@ class HostBank:
             assert self.addr % _BLK == 0
             self._pinned = True  # born pinned+mapped; pin() is a no-op
         else:
-            self._buf = mmap.mmap(-1, asize)  # lazy: address space only, no resident pages yet
+            self.fd = None
+            if _MEMFD:
+                self.fd = os.memfd_create("freetoken-bank", os.MFD_CLOEXEC)
+                os.ftruncate(self.fd, asize)
+                self._buf = mmap.mmap(self.fd, asize)  # MAP_SHARED of a lazy memfd: no resident pages yet
+            else:
+                self._buf = mmap.mmap(-1, asize)  # lazy: address space only, no resident pages yet
             _LIVE_BUFFERS.append(self._buf)
             self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
             self._pinned = False
+            if self.fd is not None:
+                _MEMFD_BANKS[self.addr] = self
+        if backing == "cuda":
+            self.fd = None
         self.tensor = torch.frombuffer(self._buf, dtype=dtype, count=self.nbytes // elsize).view(*shape)
         self._locked = False
 
@@ -197,6 +213,45 @@ def _os_lock(addr: int, nbytes: int) -> None:
             f"shrink --moe-cpu-layers)",
         )
     _os_locked_total += nbytes
+
+
+def export_bank(t: torch.Tensor) -> dict:
+    """What another process needs to map the memfd bank behind ``t`` (see ``import_bank``)."""
+    bank = _MEMFD_BANKS.get(t.data_ptr())
+    if bank is None or t.data_ptr() != bank.addr:
+        raise ValueError("tensor is not the start of a memfd host bank (set FREETOKEN_HOST_BANK_MEMFD=1)")
+    return {"pid": os.getpid(), "fd": bank.fd, "size": len(bank._buf), "shape": tuple(t.shape), "dtype": str(t.dtype).removeprefix("torch.")}
+
+
+def import_bank(meta: dict, *, pin: bool = True, profile_label: str | None = None) -> torch.Tensor:
+    """Map (and pin, for device copies) another process's memfd bank; the mapping lives as long as this process."""
+    profile = os.environ.get("FREETOKEN_PROFILE_RELOAD", "0") == "1"
+    started = time.perf_counter()
+    fd = os.open(f"/proc/{meta['pid']}/fd/{meta['fd']}", os.O_RDWR)
+    try:
+        buf = mmap.mmap(fd, meta["size"])
+    finally:
+        os.close(fd)
+    mapped = time.perf_counter()
+    _LIVE_BUFFERS.append(buf)
+    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    if pin:
+        from freetoken.kernel.pinned import host_register
+
+        try:
+            host_register(addr, meta["size"])
+        except RuntimeError as exc:
+            raise PinFailed(f"cudaHostRegister failed for an imported {meta['size'] / 2**30:.1f} GiB bank") from exc
+    pinned = time.perf_counter()
+    if profile:
+        logger.info(
+            "Reload profile: imported memfd bank label=%s source_pid=%d size=%.3f GiB mmap=%.6f s pin=%.6f s total=%.6f s",
+            profile_label or "-", meta["pid"], meta["size"] / 2**30,
+            mapped - started, pinned - mapped, pinned - started,
+        )
+    dtype = getattr(torch, meta["dtype"])
+    count = math.prod(meta["shape"])
+    return torch.frombuffer(buf, dtype=dtype, count=count).view(*meta["shape"])
 
 
 def alloc_banks(specs: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> dict[str, HostBank]:
@@ -464,6 +519,8 @@ def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int,
 __all__ = [
     "HostBank",
     "HostResidency",
+    "export_bank",
+    "import_bank",
     "LayerCompletionTracker",
     "PinPipeline",
     "alloc_banks",

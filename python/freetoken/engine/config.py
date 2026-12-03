@@ -43,6 +43,8 @@ class EngineConfig:
     # low-memory reclaimable read; "parallel" forces the fast read.
     expert_load: str = "auto"
     moe_cache_size: int = 0
+    # Optional per-rank slot counts for heterogeneous pipeline/EP layouts.
+    moe_cache_sizes: tuple[int, ...] | None = None
     moe_cache_rate: float | None = None
     moe_cache_auto: bool = False
     # --moe-cache-mem: slot-cache budget in bytes, turned into a slot count once the expert banks are loaded
@@ -95,6 +97,15 @@ class EngineConfig:
     distributed_timeout: float = 60.0
     use_dummy_weight: bool = False
     use_pynccl: bool = True
+    # Full GLM-5.x DSA: reinterpret the worker group as contiguous pipeline
+    # stages (complete rank-local layers/KV/expert banks), not tensor parallel.
+    glm_pipeline_parallel: bool = False
+    glm_pipeline_boundaries: tuple[int, ...] | None = None
+    # Tail worker ranks that own static routed-expert banks but no transformer
+    # layers/KV. Requires --glm-pipeline-parallel.
+    glm_expert_ranks: tuple[int, ...] | None = None
+    # Deterministic StaticPlacement JSON shared by the backbone and expert ranks.
+    glm_static_placement: str | None = None
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
     # KV capacity in tokens; resolved into num_page_override by _adjust_config once page_size

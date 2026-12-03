@@ -117,7 +117,7 @@ def _mixed_banks(pieces, device, layer_sink=None):
     return merge_expert_banks(parts, methods, E), methods
 
 
-def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False):
+def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False, total=4 * E):
     from freetoken.moe.offload_cache import OffloadMoeCache, bank_layouts
     from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, split_slots
     from freetoken.engine.cache_budget import layer_slot_bytes
@@ -126,7 +126,7 @@ def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False):
     slot_bytes = layer_slot_bytes(banks.sources)
     groups = group_layers("unified", bank_layouts(banks.sources, banks.layer_tags), slot_bytes)
     pools = make_pools(groups, E, TOPK, None)
-    sizes = split_slots(4 * E, pools)
+    sizes = split_slots(total, pools)
     cache = OffloadMoeCache(
         num_layers=L, num_experts=E, cache_size=sum(sizes), device=device, quant_format=banks.quant_format,
         decode_target=decode_target, hybrid_max_fetch=1, prefill_overlap=prefill_overlap,
@@ -266,6 +266,39 @@ def test_cpu_executor_computes_each_layer_in_its_format():
 
 
 @cuda
+def test_short_prefill_runs_every_route_on_the_cpu_pool(monkeypatch):
+    pytest.importorskip("freetoken.kernel._cpu_moe")
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    torch.manual_seed(2)
+    device = torch.device("cuda")
+    pieces = _pieces(seed=2)
+    cache, layers, _ = _mixed_cache(device, pieces, decode_target="hybrid")
+    monkeypatch.setenv("FREETOKEN_CPU_MOE_MULTIROW", "1")
+    ex = CpuMoeExecutor(
+        cache, top_k=TOPK, activation="silu", apply_router_weight_on_input=False, num_threads=2,
+        max_tokens=16, device=device, layer_formats=[(f, {}) for f in FORMATS],
+    )
+    assert ex.multirow
+    cache.set_cpu_executor(ex)
+    cache.cpu_prefill_tokens = 16
+    before = cache.slot_for_id.clone()
+    for M in (1, 12):  # a one-token radix tail takes the per-token kernel; longer prefills take multirow
+        hidden = torch.randn(M, H, dtype=torch.bfloat16, device=device) / 4
+        ids = torch.stack([torch.randperm(E)[:TOPK] for _ in range(M)]).to(torch.int32)
+        weights = torch.rand(M, TOPK, device=device)
+        for layer in layers:
+            out = layer._prefill_routed(hidden.clone(), weights, ids.to(device))
+            _assert_close(out, _reference(pieces, layer.layer_id, hidden, weights, ids))
+    assert torch.equal(cache.slot_for_id, before)  # nothing staged or admitted
+    # above the threshold the GPU staging path serves as before
+    cache.cpu_prefill_tokens = 4
+    for layer in layers:
+        out = layer._prefill_routed(hidden.clone(), weights, ids.to(device))
+        _assert_close(out, _reference(pieces, layer.layer_id, hidden, weights, ids))
+
+
+@cuda
 def test_ftw_stores_each_layers_own_banks(tmp_path):
     from freetoken.checkpoint.convert import _ConvertSink
     from freetoken.checkpoint.ftw import FTWWriter, load_ftw_banks
@@ -286,3 +319,80 @@ def test_ftw_stores_each_layers_own_banks(tmp_path):
             got = loaded.sources[role][layer]
             assert got.shape == tensor.shape and got.dtype == tensor.dtype, (role, layer)
             assert torch.equal(got.view(torch.uint8), tensor.view(torch.uint8)), (role, layer)
+
+
+@cuda
+def test_no_prefill_staging_serves_decode_and_short_prefill_only(monkeypatch):
+    pytest.importorskip("freetoken.kernel._cpu_moe")
+    import freetoken.moe.offload_cache as offload_cache
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    torch.manual_seed(3)
+    device = torch.device("cuda")
+    pieces = _pieces(seed=3)
+    # 12 slots hold less than one staged bf16 layer (E rows of the widest layout)
+    with pytest.raises(ValueError, match="cannot stage one whole layer"):
+        _mixed_cache(device, pieces, decode_target="hybrid", total=12)
+    monkeypatch.setattr(offload_cache, "_NO_PREFILL_STAGING", True)
+    cache, layers, _ = _mixed_cache(device, pieces, decode_target="hybrid", total=12)
+    assert not cache.can_stage_prefill()
+    monkeypatch.setenv("FREETOKEN_CPU_MOE_MULTIROW", "1")
+    ex = CpuMoeExecutor(
+        cache, top_k=TOPK, activation="silu", apply_router_weight_on_input=False, num_threads=2,
+        max_tokens=16, device=device, layer_formats=[(f, {}) for f in FORMATS],
+    )
+    cache.set_cpu_executor(ex)
+    cache.cpu_prefill_tokens = 16
+    hidden = torch.randn(12, H, dtype=torch.bfloat16, device=device) / 4
+    ids = torch.stack([torch.randperm(E)[:TOPK] for _ in range(12)]).to(torch.int32)
+    weights = torch.rand(12, TOPK, device=device)
+    for layer in layers:
+        out = layer._prefill_routed(hidden.clone(), weights, ids.to(device))
+        _assert_close(out, _reference(pieces, layer.layer_id, hidden, weights, ids))
+    for _ in range(3):
+        for layer in layers:
+            step_ids = torch.randperm(E)[:TOPK].to(torch.int32).view(1, TOPK)
+            out = layer._decode_routed(hidden[:1], weights[:1], step_ids.clone().to(device))
+            _assert_close(out, _reference(pieces, layer.layer_id, hidden[:1], weights[:1], step_ids))
+    # above the CPU threshold the prefill fails before any staging write
+    cache.cpu_prefill_tokens = 4
+    before = cache.slot_for_id.clone()
+    with pytest.raises(RuntimeError, match="needs staging"):
+        layers[0]._prefill_routed(hidden.clone(), weights, ids.to(device))
+    assert torch.equal(cache.slot_for_id, before)
+
+
+@cuda
+@pytest.mark.parametrize("hybrid_async", [False, True])
+@pytest.mark.parametrize("clamp", [False, True])
+def test_hybrid_decode_skips_routes_served_elsewhere(monkeypatch, hybrid_async, clamp):
+    """-1 routes (held by a static expert rank) take no slot, no CPU work and add nothing, whatever their weight."""
+    pytest.importorskip("freetoken.kernel._cpu_moe")
+    from freetoken.moe.cpu_executor import CpuMoeExecutor
+
+    torch.manual_seed(4)
+    device = torch.device("cuda")
+    pieces = _pieces(seed=4)
+    cache, layers, _ = _mixed_cache(device, pieces, decode_target="hybrid")
+    ex = CpuMoeExecutor(
+        cache, top_k=TOPK, activation="silu", apply_router_weight_on_input=False, num_threads=2,
+        max_tokens=4, device=device, layer_formats=[(f, {}) for f in FORMATS],
+    )
+    cache.set_cpu_executor(ex)
+    cache.hybrid_async = hybrid_async
+    if clamp:  # the GGUF kernels read every route's slot, so CPU and masked routes read slot 0 at weight 0
+        from freetoken.layers.moe import OffloadMoELayer
+
+        monkeypatch.setattr(OffloadMoELayer, "skips_inactive_slots", property(lambda self: False))
+    hidden = torch.randn(1, H, dtype=torch.bfloat16, device=device) / 4
+    for step in range(6):
+        for layer in layers:
+            ids = torch.randperm(E)[:TOPK].to(torch.int32).view(1, TOPK)
+            weights = torch.rand(1, TOPK, device=device) + 0.5
+            masked = ids.clone()
+            masked[0, step % TOPK] = -1
+            keep = masked[0] >= 0
+            out = layer._decode_routed(hidden, weights, masked.clone().to(device))
+            ref = _reference(pieces, layer.layer_id, hidden, weights[:, keep], ids[:, keep])
+            _assert_close(out, ref)
+    cache.drain_async_copies()
