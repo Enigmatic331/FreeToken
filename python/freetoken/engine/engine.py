@@ -1248,6 +1248,10 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
+        if os.environ.get("FREETOKEN_INKLING2_DUALCMP_GPUS", "").strip():
+            from freetoken.models.inkling2.dualcmp_ep import parse_sparse_prefill_max_tokens
+
+            max_tokens = max(max_tokens, parse_sparse_prefill_max_tokens())
         # Match GraphRunner's explicit-size precedence, including an empty list.
         if config.cuda_graph_bs is not None:
             graph_enabled = bool(config.cuda_graph_bs)

@@ -42,6 +42,30 @@ _ENV_MXFP8_MISS_WEIGHT = "FREETOKEN_INKLING2_MXFP8_MISS_WEIGHT"
 _ENV_HELPER_DECODE_GEMM = "FREETOKEN_INKLING2_HELPER_DECODE_GEMM"
 _ENV_GRAPHS = "FREETOKEN_INKLING2_DUALCMP_GRAPHS"
 _ENV_PROFILE = "FREETOKEN_INKLING2_DUALCMP_PROFILE"
+_ENV_SPARSE_PREFILL_MAX = "FREETOKEN_INKLING2_SPARSE_PREFILL_MAX_TOKENS"
+_ENV_MASKED_SUBCHUNK = "FREETOKEN_INKLING2_MASKED_SUBCHUNK"
+_DEFAULT_SPARSE_PREFILL_MAX = 256
+_DEFAULT_MASKED_SUBCHUNK = 4096
+
+
+def parse_sparse_prefill_max_tokens(raw: str | None = None) -> int:
+    """Parse ``FREETOKEN_INKLING2_SPARSE_PREFILL_MAX_TOKENS`` (``0``/``off`` disables; default 256)."""
+    val = (os.environ.get(_ENV_SPARSE_PREFILL_MAX, "") if raw is None else raw).strip().lower()
+    if not val:
+        return _DEFAULT_SPARSE_PREFILL_MAX
+    if val in ("0", "false", "no", "off"):
+        return 0
+    return max(0, int(val))
+
+
+def _masked_prefill_subchunk(raw: str | None = None) -> int:
+    """Parse ``FREETOKEN_INKLING2_MASKED_SUBCHUNK`` to bound MoE prefill scratch across GPUs (default 4096)."""
+    val = (os.environ.get(_ENV_MASKED_SUBCHUNK, "") if raw is None else raw).strip().lower()
+    if not val:
+        return _DEFAULT_MASKED_SUBCHUNK
+    if val in ("0", "false", "no", "off"):
+        return 0
+    return max(0, int(val))
 
 
 def _parse_helper_decode_thresh(is_sm80: bool) -> int:
@@ -266,6 +290,17 @@ def _prefill_masked_nvfp4(
 ) -> torch.Tensor:
     """Masked NVFP4 prefill GEMM supporting ``-1`` inactive slots without mutating ``x``."""
     M, H = x.shape
+    sub = _masked_prefill_subchunk()
+    if sub > 0 and M > sub:
+        out = torch.empty_like(x)
+        for lo in range(0, M, sub):
+            hi = min(M, lo + sub)
+            out[lo:hi] = _prefill_masked_nvfp4(
+                x[lo:hi], banks, topk_weights[lo:hi], slot_ids[lo:hi],
+                num_experts_view, num_experts_global, activation,
+                apply_router_weight_on_input, act_alpha, act_limit,
+            )
+        return out
     top_k = slot_ids.shape[1]
     gu_p, gu_s, gu_g = banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"]
     dn_p, dn_s, dn_g = banks["down"], banks["down_scale"], banks["down_global"]
@@ -312,6 +347,17 @@ def _prefill_masked_mxfp8(
 ) -> torch.Tensor:
     """Masked MXFP8 prefill GEMM supporting ``-1`` inactive slots without mutating ``x``."""
     M, H = x.shape
+    sub = _masked_prefill_subchunk()
+    if sub > 0 and M > sub:
+        out = torch.empty_like(x)
+        for lo in range(0, M, sub):
+            hi = min(M, lo + sub)
+            out[lo:hi] = _prefill_masked_mxfp8(
+                x[lo:hi], banks, topk_weights[lo:hi], slot_ids[lo:hi],
+                num_experts_view, num_experts_global, activation,
+                act_alpha, act_limit,
+            )
+        return out
     top_k = slot_ids.shape[1]
     gu_p, gu_s = banks["gate_up"], banks["gate_up_scale"]
     dn_p, dn_s = banks["down"], banks["down_scale"]
@@ -480,6 +526,11 @@ class _HelperDevice:
     def ensure_prefill_capacity(self, tokens: int, hidden_size: int, dtype: torch.dtype, top_k: int | None = None) -> None:
         if self.dev_pre_x is not None and self.dev_pre_x.shape[0] < tokens:
             tk = top_k or (self.dev_pre_ids.shape[1] if self.dev_pre_ids is not None else 8)
+            self.dev_pre_x = None
+            self.dev_pre_ids = None
+            self.dev_pre_w = None
+            self.pin_pre_out = None
+            self.primary_pre_part = None
             with torch.cuda.device(self.device):
                 self.dev_pre_x = torch.empty((tokens, hidden_size), dtype=dtype, device=self.device)
                 self.dev_pre_ids = torch.empty((tokens, tk), dtype=torch.int32, device=self.device)
@@ -677,9 +728,10 @@ class _HelperDevice:
         act_alpha: float,
         act_limit: float,
         profile: bool = False,
+        static_only: bool = False,
     ) -> tuple[bool, dict[str, torch.cuda.Event | None] | None]:
         has_static = self.static_counts[layer_id] > 0
-        has_cold = self.prefill_stream and self.cold_counts[layer_id] > 0
+        has_cold = (not static_only) and self.prefill_stream and self.cold_counts[layer_id] > 0
         if not has_static and not has_cold:
             return False, None
         with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
@@ -695,8 +747,9 @@ class _HelperDevice:
             dx.copy_(pin_x[:rows], non_blocking=True)
             dids.copy_(pin_ids[:rows], non_blocking=True)
             dw.copy_(pin_w[:rows], non_blocking=True)
-            self.pre_in_h2d_done_ev.record(self.compute_stream)
-            self.has_pre_in_h2d = True
+            if not static_only:
+                self.pre_in_h2d_done_ev.record(self.compute_stream)
+                self.has_pre_in_h2d = True
             total_out: torch.Tensor | None = None
             is_nvfp4 = self.layer_formats[layer_id] == "nvfp4"
 
@@ -706,15 +759,38 @@ class _HelperDevice:
                 sb = self.static_banks[layer_id]
                 assert sb is not None
                 if is_nvfp4:
-                    total_out = _prefill_masked_nvfp4(
-                        dx, sb, dw, s_slots, self.static_counts[layer_id], self.num_experts,
-                        activation, apply_router_weight_on_input, act_alpha, act_limit,
-                    )
+                    if static_only and (self.decode_gemm_thresh <= 0 or rows < self.decode_gemm_thresh):
+                        total_out = fused_experts_decode_nvfp4_marlin(
+                            dx,
+                            sb["gate_up"], sb["gate_up_scale"], sb["gate_up_global"],
+                            sb["down"], sb["down_scale"], sb["down_global"],
+                            dw, s_slots,
+                            activation=activation,
+                            apply_router_weight_on_input=apply_router_weight_on_input,
+                            act_alpha=act_alpha,
+                            act_limit=act_limit,
+                        )
+                    else:
+                        total_out = _prefill_masked_nvfp4(
+                            dx, sb, dw, s_slots, self.static_counts[layer_id], self.num_experts,
+                            activation, apply_router_weight_on_input, act_alpha, act_limit,
+                        )
                 else:
-                    total_out = _prefill_masked_mxfp8(
-                        dx, sb, dw, s_slots, self.static_counts[layer_id], self.num_experts,
-                        activation, act_alpha, act_limit,
-                    )
+                    if static_only and rows < 16:
+                        total_out = fused_experts_decode_mxfp8(
+                            dx,
+                            sb["gate_up"], sb["gate_up_scale"],
+                            sb["down"], sb["down_scale"],
+                            dw, s_slots,
+                            activation=activation,
+                            act_alpha=act_alpha,
+                            act_limit=act_limit,
+                        )
+                    else:
+                        total_out = _prefill_masked_mxfp8(
+                            dx, sb, dw, s_slots, self.static_counts[layer_id], self.num_experts,
+                            activation, act_alpha, act_limit,
+                        )
             if prof_evs is not None:
                 ev_sd = torch.cuda.Event(enable_timing=True)
                 ev_sd.record(self.compute_stream)
@@ -937,12 +1013,20 @@ class DualCMPCoordinator:
             for i, sp in enumerate(helper_specs)
         ]
 
-        cov_hits = 0
+        exec_cap = self.offload_cache.cpu_executor.max_tokens if self.offload_cache.cpu_executor is not None else 0
+        req_sparse = parse_sparse_prefill_max_tokens()
+        self.sparse_prefill_max_tokens = (
+            min(req_sparse, exec_cap)
+            if (req_sparse > 0 and self.offload_cache.decode_target in ("hybrid", "cpu") and exec_cap > 0)
+            else 0
+        )
+
         # Summary log of static vs cold shard sizes
         p_cnts = [len(c) for c in self.primary_cold]
         logger.info_rank0(
             f"Inkling-2-Small Dual-CMP ready: helpers={len(self.helpers)}, "
-            f"primary cold experts min/avg/max={min(p_cnts)}/{sum(p_cnts)/len(p_cnts):.1f}/{max(p_cnts)} per layer"
+            f"primary cold experts min/avg/max={min(p_cnts)}/{sum(p_cnts)/len(p_cnts):.1f}/{max(p_cnts)} per layer, "
+            f"sparse_prefill_max_tokens={self.sparse_prefill_max_tokens}"
         )
 
     def _ensure_decode_buf_capacity(self, rows: int) -> None:
@@ -1345,6 +1429,9 @@ class DualCMPCoordinator:
     def _ensure_prefill_buf_capacity(self, tokens: int) -> None:
         if tokens <= self.max_prefill_tokens:
             return
+        self.pin_pre_x = None
+        self.pin_pre_ids = None
+        self.pin_pre_w = None
         with torch.cuda.device(self.primary_device):
             self.pin_pre_x = alloc_pinned_tensor(tokens, self.hidden_size, dtype=self.dtype)
             self.pin_pre_ids = alloc_pinned_tensor(tokens, self.top_k, dtype=torch.int32)
@@ -1352,6 +1439,48 @@ class DualCMPCoordinator:
         for h in self.helpers:
             h.ensure_prefill_capacity(tokens, self.hidden_size, self.dtype, top_k=self.top_k)
         self.max_prefill_tokens = tokens
+
+    def forward_sparse_prefill(self, layer_id: int, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Short-prefill fast path: helpers compute static banks without PCIe cold-weight sweeps; primary uses hybrid LRU + CPU."""
+        M = x.shape[0]
+        if M > self.max_prefill_tokens:
+            self._ensure_prefill_buf_capacity(M)
+        primary_stream = torch.cuda.current_stream(self.primary_device)
+        self.inputs_ready_ev.record(primary_stream)
+        with torch.cuda.stream(self.d2h_stream):
+            self.d2h_stream.wait_event(self.inputs_ready_ev)
+            self.pin_pre_x[:M].copy_(x, non_blocking=True)
+            self.pin_pre_ids[:M].copy_(ids, non_blocking=True)
+            self.pin_pre_w[:M].copy_(weights, non_blocking=True)
+            self.pin_pre_ready_ev.record(self.d2h_stream)
+
+        activation, apply_w, alpha, limit = self.layer_params[layer_id]
+        buf_id = layer_id % 2
+        launched: list[_HelperDevice] = []
+        for h in self.helpers:
+            ok, _ = h.launch_prefill(
+                layer_id, buf_id, M, self.pin_pre_x, self.pin_pre_ids, self.pin_pre_w, self.pin_pre_ready_ev,
+                self.bank_sources, activation, apply_w, alpha, limit, profile=False, static_only=True,
+            )
+            if ok:
+                launched.append(h)
+
+        # Route directly to _decode_routed (hybrid LRU + EPYC CPU) so batch.is_prefill doesn't trigger full-layer PCIe sweep.
+        remote = self.remote_mask[layer_id][ids.long()]
+        local_w = weights.masked_fill(remote, 0.0)
+        local_ids = ids.masked_fill(remote, -1).to(torch.int32).contiguous()
+        local_out = self.moe_layers[layer_id]._decode_routed(x, local_w, local_ids)
+
+        if launched:
+            acc = local_out.float()
+            for h in launched:
+                primary_stream.wait_event(h.pre_done_ev)
+                assert h.primary_pre_part is not None and h.pin_pre_out is not None
+                h.primary_pre_part[:M].copy_(h.pin_pre_out[:M], non_blocking=True)
+                acc.add_(h.primary_pre_part[:M])
+            return acc.to(x.dtype)
+        primary_stream.wait_event(self.pin_pre_ready_ev)
+        return local_out
 
     def _prefetch_primary_cold(self, layer_id: int) -> None:
         if layer_id >= self.num_layers or not self.primary_cold[layer_id]:
@@ -1386,6 +1515,8 @@ class DualCMPCoordinator:
 
     def forward_prefill(self, layer_id: int, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         M = x.shape[0]
+        if self.sparse_prefill_max_tokens > 0 and M <= self.sparse_prefill_max_tokens:
+            return self.forward_sparse_prefill(layer_id, x, weights, ids)
         if M > self.max_prefill_tokens:
             self._ensure_prefill_buf_capacity(M)
 
@@ -1571,5 +1702,6 @@ __all__ = [
     "build_placement",
     "maybe_create_dualcmp_coordinator",
     "parse_dualcmp_gpus",
+    "parse_sparse_prefill_max_tokens",
     "resolve_device_by_uuid",
 ]
