@@ -1516,6 +1516,9 @@ class Engine:
         if self.spec is not None:
             draft_bs = spec_bs if (dualcmp and spec_bs is not None) else runner.graph_bs_list
             self.spec.capture_graphs(draft_bs, runner.graph_pool)
+        if dualcmp and getattr(self.model, "_dualcmp_coord", None) is not None:
+            graph_bs = spec_bs if spec_bs is not None else runner.graph_bs_list
+            self.model._dualcmp_coord.capture_decode_graphs([bs * rows for bs in graph_bs], self.stream)
         return runner
 
     def _prepare_verify_batch(self, batch: Batch) -> None:

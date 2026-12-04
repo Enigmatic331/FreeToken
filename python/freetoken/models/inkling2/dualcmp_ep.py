@@ -40,6 +40,7 @@ _ENV_DUALCMP_GPUS = "FREETOKEN_INKLING2_DUALCMP_GPUS"
 _ENV_COLD_WEIGHTS = "FREETOKEN_INKLING2_COLD_WEIGHTS"
 _ENV_MXFP8_MISS_WEIGHT = "FREETOKEN_INKLING2_MXFP8_MISS_WEIGHT"
 _ENV_HELPER_DECODE_GEMM = "FREETOKEN_INKLING2_HELPER_DECODE_GEMM"
+_ENV_GRAPHS = "FREETOKEN_INKLING2_DUALCMP_GRAPHS"
 _ENV_PROFILE = "FREETOKEN_INKLING2_DUALCMP_PROFILE"
 
 
@@ -415,8 +416,13 @@ class _HelperDevice:
             self.cold_buf_layer: list[int | None] = [None, None]
             self.cold_buf_has_release = [False, False]
             self.dev_pre_x: torch.Tensor | None = None
+            self.dev_pre_ids: torch.Tensor | None = None
+            self.dev_pre_w: torch.Tensor | None = None
             self.pin_pre_out: torch.Tensor | None = None
             self.pre_done_ev = torch.cuda.Event()
+            self.pre_in_h2d_done_ev = torch.cuda.Event()
+            self.has_pre_in_h2d = False
+            self.decode_graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
             arena_bytes = 0
             if cold_assign is not None:
                 cold_table = torch.full((self.num_layers, self.num_experts), -1, dtype=torch.int32)
@@ -443,6 +449,8 @@ class _HelperDevice:
                     self.cold_arenas.append(arena)
                     arena_bytes += sum(t.numel() for t in arena.values())
                 self.dev_pre_x = torch.empty((max_prefill_tokens, hidden_size), dtype=dtype, device=self.device)
+                self.dev_pre_ids = torch.empty((max_prefill_tokens, top_k), dtype=torch.int32, device=self.device)
+                self.dev_pre_w = torch.empty((max_prefill_tokens, top_k), dtype=torch.float32, device=self.device)
                 self.pin_pre_out = alloc_pinned_tensor(max_prefill_tokens, hidden_size, dtype=dtype)
 
         with torch.cuda.device(primary_device):
@@ -458,6 +466,8 @@ class _HelperDevice:
                 # CMP #1 (x4) also runs static prefill partials even without cold buffers
                 with torch.cuda.device(self.device):
                     self.dev_pre_x = torch.empty((max_prefill_tokens, hidden_size), dtype=dtype, device=self.device)
+                    self.dev_pre_ids = torch.empty((max_prefill_tokens, top_k), dtype=torch.int32, device=self.device)
+                    self.dev_pre_w = torch.empty((max_prefill_tokens, top_k), dtype=torch.float32, device=self.device)
                     self.pin_pre_out = alloc_pinned_tensor(max_prefill_tokens, hidden_size, dtype=dtype)
 
         free_b, tot_b = torch.cuda.mem_get_info(self.device)
@@ -467,10 +477,13 @@ class _HelperDevice:
             f"cold_arena={arena_bytes / 2**30:.2f} GiB, free={free_b / 2**30:.2f}/{tot_b / 2**30:.2f} GiB"
         )
 
-    def ensure_prefill_capacity(self, tokens: int, hidden_size: int, dtype: torch.dtype) -> None:
+    def ensure_prefill_capacity(self, tokens: int, hidden_size: int, dtype: torch.dtype, top_k: int | None = None) -> None:
         if self.dev_pre_x is not None and self.dev_pre_x.shape[0] < tokens:
+            tk = top_k or (self.dev_pre_ids.shape[1] if self.dev_pre_ids is not None else 8)
             with torch.cuda.device(self.device):
                 self.dev_pre_x = torch.empty((tokens, hidden_size), dtype=dtype, device=self.device)
+                self.dev_pre_ids = torch.empty((tokens, tk), dtype=torch.int32, device=self.device)
+                self.dev_pre_w = torch.empty((tokens, tk), dtype=torch.float32, device=self.device)
                 self.pin_pre_out = alloc_pinned_tensor(tokens, hidden_size, dtype=dtype)
             with torch.cuda.device(self.primary_device):
                 self.primary_pre_part = torch.empty((tokens, hidden_size), dtype=dtype, device=self.primary_device)
@@ -489,12 +502,20 @@ class _HelperDevice:
                 views[cname] = arena[cname][: count * row_b].view(src.dtype).view(count, *src.shape[1:])
         return views
 
-    def prefetch_cold_layer(self, layer_id: int, buf_id: int, bank_sources: dict[str, list[torch.Tensor]]) -> None:
+    def prefetch_cold_layer(
+        self,
+        layer_id: int,
+        buf_id: int,
+        bank_sources: dict[str, list[torch.Tensor]],
+        wait_ev: torch.cuda.Event | None = None,
+    ) -> None:
         if not self.prefill_stream or layer_id >= self.num_layers or self.cold_counts[layer_id] == 0:
             return
         if self.cold_buf_layer[buf_id] == layer_id:
             return
         with torch.cuda.device(self.device), torch.cuda.stream(self.copy_stream):
+            if wait_ev is not None:
+                self.copy_stream.wait_event(wait_ev)
             if self.cold_buf_has_release[buf_id]:
                 self.copy_stream.wait_event(self.cold_release_ev[buf_id])
             views = self.cold_views(layer_id, buf_id, bank_sources)
@@ -509,6 +530,93 @@ class _HelperDevice:
                     dst[d0:d1].copy_(src[s0:s1], non_blocking=True)
             self.cold_ready_ev[buf_id].record(self.copy_stream)
         self.cold_buf_layer[buf_id] = layer_id
+
+    def _run_decode_ops(
+        self,
+        layer_id: int,
+        buf_id: int,
+        rows: int,
+        pin_x: torch.Tensor,
+        pin_ids: torch.Tensor,
+        pin_w: torch.Tensor,
+        activation: str,
+        apply_router_weight_on_input: bool,
+        act_alpha: float,
+        act_limit: float,
+        record_h2d_ev: bool,
+    ) -> None:
+        banks = self.static_banks[layer_id]
+        assert banks is not None
+        dx = self.dev_x[buf_id][:rows]
+        dids = self.dev_ids[buf_id][:rows]
+        dw = self.dev_w[buf_id][:rows]
+        dx.copy_(pin_x[:rows], non_blocking=True)
+        dids.copy_(pin_ids[:rows], non_blocking=True)
+        dw.copy_(pin_w[:rows], non_blocking=True)
+        if record_h2d_ev:
+            self.h2d_done_ev[buf_id].record(self.compute_stream)
+            self.has_h2d_ev[buf_id] = True
+
+        # Map global expert ID -> static local slot (-1 for experts not on this helper)
+        slots = self.slot_table[layer_id][dids.long()].to(torch.int32)
+        if self.layer_formats[layer_id] == "nvfp4":
+            if self.decode_gemm_thresh > 0 and rows >= self.decode_gemm_thresh:
+                out = _prefill_masked_nvfp4(
+                    dx, banks, dw, slots, self.static_counts[layer_id], self.num_experts,
+                    activation, apply_router_weight_on_input, act_alpha, act_limit,
+                )
+            else:
+                out = fused_experts_decode_nvfp4_marlin(
+                    dx,
+                    banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"],
+                    banks["down"], banks["down_scale"], banks["down_global"],
+                    dw, slots,
+                    activation=activation,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    act_alpha=act_alpha,
+                    act_limit=act_limit,
+                )
+        else:
+            out = fused_experts_decode_mxfp8(
+                dx,
+                banks["gate_up"], banks["gate_up_scale"],
+                banks["down"], banks["down_scale"],
+                dw, slots,
+                activation=activation,
+                act_alpha=act_alpha,
+                act_limit=act_limit,
+            )
+        if record_h2d_ev and self.has_consumed_ev[buf_id]:
+            self.compute_stream.wait_event(self.consumed_ev[buf_id])
+        self.pin_out[buf_id][:rows].copy_(out, non_blocking=True)
+
+    def capture_decode_graphs(
+        self,
+        rows_list: list[int],
+        pin_x: list[torch.Tensor],
+        pin_ids: list[torch.Tensor],
+        pin_w: list[torch.Tensor],
+        layer_params: list[tuple[str, bool, float, float]],
+    ) -> None:
+        if not rows_list:
+            return
+        with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
+            h_pool = None
+            for rows in rows_list:
+                for l in range(self.num_layers):
+                    if self.static_counts[l] == 0:
+                        continue
+                    act, apply_w, alpha, limit = layer_params[l]
+                    # Warmup once on buf 0 outside graph capture to trigger any Triton/Gluon JIT
+                    self._run_decode_ops(l, 0, rows, pin_x[0], pin_ids[0], pin_w[0], act, apply_w, alpha, limit, record_h2d_ev=False)
+                    self.compute_stream.synchronize()
+                    for b in range(2):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, pool=h_pool, stream=self.compute_stream):
+                            self._run_decode_ops(l, b, rows, pin_x[b], pin_ids[b], pin_w[b], act, apply_w, alpha, limit, record_h2d_ev=False)
+                        if h_pool is None:
+                            h_pool = g.pool()
+                        self.decode_graphs[(l, b, rows)] = g
 
     def launch_decode(
         self,
@@ -529,51 +637,23 @@ class _HelperDevice:
         if banks is None:
             return None
         with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
+            self.compute_stream.wait_event(pin_ready_ev)
+            if self.has_consumed_ev[buf_id]:
+                self.compute_stream.wait_event(self.consumed_ev[buf_id])
             h_start = torch.cuda.Event(enable_timing=True) if profile else None
             if h_start is not None:
                 h_start.record(self.compute_stream)
-            self.compute_stream.wait_event(pin_ready_ev)
-            dx = self.dev_x[buf_id][:rows]
-            dids = self.dev_ids[buf_id][:rows]
-            dw = self.dev_w[buf_id][:rows]
-            dx.copy_(pin_x[:rows], non_blocking=True)
-            dids.copy_(pin_ids[:rows], non_blocking=True)
-            dw.copy_(pin_w[:rows], non_blocking=True)
+            g = self.decode_graphs.get((layer_id, buf_id, rows))
+            if g is not None:
+                g.replay()
+            else:
+                self._run_decode_ops(
+                    layer_id, buf_id, rows, pin_x, pin_ids, pin_w,
+                    activation, apply_router_weight_on_input, act_alpha, act_limit,
+                    record_h2d_ev=False,
+                )
             self.h2d_done_ev[buf_id].record(self.compute_stream)
             self.has_h2d_ev[buf_id] = True
-
-            # Map global expert ID -> static local slot (-1 for experts not on this helper)
-            slots = self.slot_table[layer_id][dids.long()].to(torch.int32)
-            if self.layer_formats[layer_id] == "nvfp4":
-                if self.decode_gemm_thresh > 0 and rows >= self.decode_gemm_thresh:
-                    out = _prefill_masked_nvfp4(
-                        dx, banks, dw, slots, self.static_counts[layer_id], self.num_experts,
-                        activation, apply_router_weight_on_input, act_alpha, act_limit,
-                    )
-                else:
-                    out = fused_experts_decode_nvfp4_marlin(
-                        dx,
-                        banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"],
-                        banks["down"], banks["down_scale"], banks["down_global"],
-                        dw, slots,
-                        activation=activation,
-                        apply_router_weight_on_input=apply_router_weight_on_input,
-                        act_alpha=act_alpha,
-                        act_limit=act_limit,
-                    )
-            else:
-                out = fused_experts_decode_mxfp8(
-                    dx,
-                    banks["gate_up"], banks["gate_up_scale"],
-                    banks["down"], banks["down_scale"],
-                    dw, slots,
-                    activation=activation,
-                    act_alpha=act_alpha,
-                    act_limit=act_limit,
-                )
-            if self.has_consumed_ev[buf_id]:
-                self.compute_stream.wait_event(self.consumed_ev[buf_id])
-            self.pin_out[buf_id][:rows].copy_(out, non_blocking=True)
             h_done = None
             if h_start is not None:
                 h_done = torch.cuda.Event(enable_timing=True)
@@ -603,16 +683,20 @@ class _HelperDevice:
         if not has_static and not has_cold:
             return False, None
         with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
+            self.compute_stream.wait_event(pin_ready_ev)
             prof_evs: dict[str, torch.cuda.Event | None] | None = None
             if profile:
                 ev_s = torch.cuda.Event(enable_timing=True)
                 ev_s.record(self.compute_stream)
                 prof_evs = {"h_start": ev_s, "h_static_done": None, "h_cold_wait_done": None, "h_done": None}
-            self.compute_stream.wait_event(pin_ready_ev)
             dx = self.dev_pre_x[:rows]
+            dids = self.dev_pre_ids[:rows]
+            dw = self.dev_pre_w[:rows]
             dx.copy_(pin_x[:rows], non_blocking=True)
-            dids = pin_ids[:rows].to(self.device, non_blocking=True)
-            dw = pin_w[:rows].to(self.device, non_blocking=True)
+            dids.copy_(pin_ids[:rows], non_blocking=True)
+            dw.copy_(pin_w[:rows], non_blocking=True)
+            self.pre_in_h2d_done_ev.record(self.compute_stream)
+            self.has_pre_in_h2d = True
             total_out: torch.Tensor | None = None
             is_nvfp4 = self.layer_formats[layer_id] == "nvfp4"
 
@@ -744,6 +828,7 @@ class DualCMPCoordinator:
         self.helper_specs = helper_specs
         layers = list(model.model.layers.op_list)
         first_moe = layers[0].mlp
+        self.moe_layers = [layer.mlp.experts for layer in layers]
         self.num_layers = len(layers)
         self.num_experts = first_moe.num_experts
         self.top_k = first_moe.top_k
@@ -797,9 +882,16 @@ class DualCMPCoordinator:
             self.primary_copy_stream = torch.cuda.Stream(device=self.primary_device)
             self.inputs_ready_ev = torch.cuda.Event()
             self.pin_ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
+            self.has_pin_ready_ev = [False, False]
             self.pin_x = [alloc_pinned_tensor(max_decode_rows, self.hidden_size, dtype=self.dtype) for _ in range(2)]
             self.pin_ids = [alloc_pinned_tensor(max_decode_rows, self.top_k, dtype=torch.int32) for _ in range(2)]
             self.pin_w = [alloc_pinned_tensor(max_decode_rows, self.top_k, dtype=torch.float32) for _ in range(2)]
+
+            self.p_x = [torch.empty((max_decode_rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
+            self.p_ids = [torch.empty((max_decode_rows, self.top_k), dtype=torch.int32, device=self.primary_device) for _ in range(2)]
+            self.p_w = [torch.empty((max_decode_rows, self.top_k), dtype=torch.float32, device=self.primary_device) for _ in range(2)]
+            self.p_local_out = [torch.empty((max_decode_rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
+            self.p_final_out = [torch.empty((max_decode_rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
 
             self.pin_pre_x = alloc_pinned_tensor(max_prefill_tokens, self.hidden_size, dtype=self.dtype)
             self.pin_pre_ids = alloc_pinned_tensor(max_prefill_tokens, self.top_k, dtype=torch.int32)
@@ -815,6 +907,10 @@ class DualCMPCoordinator:
         self.max_decode_rows = max_decode_rows
         self.max_prefill_tokens = max_prefill_tokens
         self._decode_step = 0
+        self._d2h_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._p_moe_graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
+        self._p_red_graphs: dict[tuple[tuple[int, ...], int, int], torch.cuda.CUDAGraph] = {}
+        self._captured_rows: set[int] = set()
         self.profile_enabled = os.environ.get(_ENV_PROFILE, "").strip() == "1"
         self._prof_dec_passes: list[tuple[int, list[dict]]] = []
         self._prof_dec_cur: list[dict] = []
@@ -856,18 +952,146 @@ class DualCMPCoordinator:
             self.pin_x = [alloc_pinned_tensor(rows, self.hidden_size, dtype=self.dtype) for _ in range(2)]
             self.pin_ids = [alloc_pinned_tensor(rows, self.top_k, dtype=torch.int32) for _ in range(2)]
             self.pin_w = [alloc_pinned_tensor(rows, self.top_k, dtype=torch.float32) for _ in range(2)]
+            self.p_x = [torch.empty((rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
+            self.p_ids = [torch.empty((rows, self.top_k), dtype=torch.int32, device=self.primary_device) for _ in range(2)]
+            self.p_w = [torch.empty((rows, self.top_k), dtype=torch.float32, device=self.primary_device) for _ in range(2)]
+            self.p_local_out = [torch.empty((rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
+            self.p_final_out = [torch.empty((rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
+        self._d2h_graphs.clear()
+        self._p_moe_graphs.clear()
+        self._p_red_graphs.clear()
+        self._captured_rows.clear()
         for h in self.helpers:
             with torch.cuda.device(h.device):
                 h.dev_x = [torch.empty((rows, self.hidden_size), dtype=self.dtype, device=h.device) for _ in range(2)]
                 h.dev_ids = [torch.empty((rows, self.top_k), dtype=torch.int32, device=h.device) for _ in range(2)]
                 h.dev_w = [torch.empty((rows, self.top_k), dtype=torch.float32, device=h.device) for _ in range(2)]
                 h.pin_out = [alloc_pinned_tensor(rows, self.hidden_size, dtype=self.dtype) for _ in range(2)]
+                h.decode_graphs.clear()
                 h.has_h2d_ev = [False, False]
                 h.has_done_ev = [False, False]
             with torch.cuda.device(self.primary_device):
                 h.primary_part = [torch.empty((rows, self.hidden_size), dtype=self.dtype, device=self.primary_device) for _ in range(2)]
                 h.has_consumed_ev = [False, False]
         self.max_decode_rows = rows
+
+    def capture_decode_graphs(self, rows_list: list[int], primary_stream: torch.cuda.Stream) -> None:
+        raw_g = os.environ.get(_ENV_GRAPHS, "1").strip().lower()
+        if raw_g in ("0", "false", "no", "off"):
+            logger.info_rank0("Inkling-2-Small Dual-CMP decode graphs disabled via FREETOKEN_INKLING2_DUALCMP_GRAPHS=0")
+            return
+        targets = sorted({r for r in rows_list if r > 0})
+        if not targets:
+            return
+        max_rows = max(targets)
+        if max_rows > self.max_decode_rows:
+            self._ensure_decode_buf_capacity(max_rows)
+
+        cpu_exec = getattr(self.offload_cache, "cpu_executor", None)
+        p_moe_safe = True if cpu_exec is None else bool(cpu_exec.graph_capture_safe(self.dtype))
+        if not p_moe_safe:
+            logger.warning_rank0("CpuMoeExecutor is not graph-safe; capturing Dual-CMP helper & reduce graphs only")
+
+        # Initialize static staging with distinct valid expert IDs [0..top_k-1] and uniform weights.
+        base_ids = torch.arange(self.top_k, dtype=torch.int32).unsqueeze(0).expand(max_rows, self.top_k).contiguous()
+        base_w = torch.full((max_rows, self.top_k), 1.0 / self.top_k, dtype=torch.float32)
+        for b in range(2):
+            self.p_x[b][:max_rows].zero_()
+            self.p_ids[b][:max_rows].copy_(base_ids)
+            self.p_w[b][:max_rows].copy_(base_w)
+            self.pin_x[b][:max_rows].zero_()
+            self.pin_ids[b][:max_rows].copy_(base_ids)
+            self.pin_w[b][:max_rows].copy_(base_w)
+            self.p_local_out[b][:max_rows].zero_()
+            for h in self.helpers:
+                h.pin_out[b][:max_rows].zero_()
+
+        torch.cuda.synchronize(self.primary_device)
+        for h in self.helpers:
+            torch.cuda.synchronize(h.device)
+
+        # 1. Capture per-helper decode CUDA graphs on each helper GPU
+        for h in self.helpers:
+            h.capture_decode_graphs(targets, self.pin_x, self.pin_ids, self.pin_w, self.layer_params)
+
+        # 2. Capture D2H staging graphs, primary MoE graphs, and reduction graphs on primary GPU
+        active_masks = {
+            tuple(h.helper_idx for h in self.helpers if h.static_counts[l] > 0)
+            for l in range(self.num_layers)
+        }
+        with torch.cuda.device(self.primary_device):
+            d2h_pool = None
+            with torch.cuda.stream(self.d2h_stream):
+                for rows in targets:
+                    self.pin_x[0][:rows].copy_(self.p_x[0][:rows], non_blocking=True)
+                    self.pin_ids[0][:rows].copy_(self.p_ids[0][:rows], non_blocking=True)
+                    self.pin_w[0][:rows].copy_(self.p_w[0][:rows], non_blocking=True)
+                    self.d2h_stream.synchronize()
+                    for b in range(2):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, pool=d2h_pool, stream=self.d2h_stream):
+                            self.pin_x[b][:rows].copy_(self.p_x[b][:rows], non_blocking=True)
+                            self.pin_ids[b][:rows].copy_(self.p_ids[b][:rows], non_blocking=True)
+                            self.pin_w[b][:rows].copy_(self.p_w[b][:rows], non_blocking=True)
+                        if d2h_pool is None:
+                            d2h_pool = g.pool()
+                        self._d2h_graphs[(b, rows)] = g
+
+            p_pool = None
+            cap_stream = (
+                torch.cuda.Stream(device=self.primary_device)
+                if primary_stream == torch.cuda.default_stream(self.primary_device)
+                else primary_stream
+            )
+            with torch.cuda.stream(cap_stream):
+                for rows in targets:
+                    if p_moe_safe:
+                        for l in range(self.num_layers):
+                            experts_l = self.moe_layers[l]
+                            def _run_p_moe(b_idx: int, lid: int = l, ml=experts_l, r: int = rows) -> None:
+                                remote = self.remote_mask[lid][self.p_ids[b_idx][:r].long()]
+                                lw = self.p_w[b_idx][:r].masked_fill(remote, 0.0)
+                                lids = self.p_ids[b_idx][:r].masked_fill(remote, -1).to(torch.int32).contiguous()
+                                self.p_local_out[b_idx][:r].copy_(ml._decode_routed(self.p_x[b_idx][:r].clone(), lw, lids))
+                            _run_p_moe(0)
+                            cap_stream.synchronize()
+                            for b in range(2):
+                                g = torch.cuda.CUDAGraph()
+                                with torch.cuda.graph(g, pool=p_pool, stream=cap_stream):
+                                    _run_p_moe(b)
+                                if p_pool is None:
+                                    p_pool = g.pool()
+                                self._p_moe_graphs[(l, b, rows)] = g
+
+                    for mask in sorted(active_masks):
+                        if not mask:
+                            continue
+                        hs = [self.helpers[idx] for idx in mask]
+                        def _run_red(b_idx: int, h_list=hs, r: int = rows) -> None:
+                            acc = self.p_local_out[b_idx][:r].float()
+                            for h in h_list:
+                                h.primary_part[b_idx][:r].copy_(h.pin_out[b_idx][:r], non_blocking=True)
+                                acc.add_(h.primary_part[b_idx][:r])
+                            self.p_final_out[b_idx][:r].copy_(acc.to(self.dtype))
+                        _run_red(0)
+                        cap_stream.synchronize()
+                        for b in range(2):
+                            g = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g, pool=p_pool, stream=cap_stream):
+                                _run_red(b)
+                            if p_pool is None:
+                                p_pool = g.pool()
+                            self._p_red_graphs[(mask, b, rows)] = g
+
+        torch.cuda.synchronize(self.primary_device)
+        for h in self.helpers:
+            torch.cuda.synchronize(h.device)
+        self.offload_cache.reset()
+        self._captured_rows = set(targets)
+        logger.info_rank0(
+            f"Inkling-2-Small Dual-CMP decode graphs captured for rows={targets} "
+            f"(primary_moe={p_moe_safe}, helpers={len(self.helpers)})"
+        )
 
     def _flush_decode_profile(self) -> None:
         if not self._prof_dec_passes:
@@ -997,25 +1221,32 @@ class DualCMPCoordinator:
             t_start = t_d2h = None
 
         # 1. Start async D2H of (x, ids, weights) onto pinned double buffer buf_id
+        d2h_g = self._d2h_graphs.get((buf_id, M))
+        if d2h_g is not None:
+            if self.has_pin_ready_ev[buf_id]:
+                primary_stream.wait_event(self.pin_ready_ev[buf_id])
+            self.p_x[buf_id][:M].copy_(x)
+            self.p_ids[buf_id][:M].copy_(ids)
+            self.p_w[buf_id][:M].copy_(weights)
         self.inputs_ready_ev.record(primary_stream)
         with torch.cuda.stream(self.d2h_stream):
             self.d2h_stream.wait_event(self.inputs_ready_ev)
             for h in self.helpers:
                 if h.has_h2d_ev[buf_id]:
                     self.d2h_stream.wait_event(h.h2d_done_ev[buf_id])
-            self.pin_x[buf_id][:M].copy_(x, non_blocking=True)
-            self.pin_ids[buf_id][:M].copy_(ids, non_blocking=True)
-            self.pin_w[buf_id][:M].copy_(weights, non_blocking=True)
+            if d2h_g is not None:
+                d2h_g.replay()
+            else:
+                self.pin_x[buf_id][:M].copy_(x, non_blocking=True)
+                self.pin_ids[buf_id][:M].copy_(ids, non_blocking=True)
+                self.pin_w[buf_id][:M].copy_(weights, non_blocking=True)
             self.pin_ready_ev[buf_id].record(self.d2h_stream)
+            self.has_pin_ready_ev[buf_id] = True
             if t_d2h is not None:
                 t_d2h.record(self.d2h_stream)
 
-        # 2. Mask out remotely handled experts on primary stream without CPU sync
-        remote = self.remote_mask[layer_id][ids.long()]
-        local_w = weights.masked_fill(remote, 0.0)
-        local_ids = ids.masked_fill(remote, -1).to(torch.int32).contiguous()
-
-        # 3. Enqueue helper GPUs asynchronously behind pin_ready_ev[buf_id]
+        # 2. Enqueue helper GPUs asynchronously behind pin_ready_ev[buf_id] FIRST if primary is graphed,
+        #    or mask locally when eager; helper graph replays take ~5us each on host.
         px, pids, pw, prev_ev = self.pin_x[buf_id], self.pin_ids[buf_id], self.pin_w[buf_id], self.pin_ready_ev[buf_id]
         active_helpers: list[_HelperDevice] = []
         helper_evs: dict[int, tuple[torch.cuda.Event, torch.cuda.Event]] = {}
@@ -1028,31 +1259,56 @@ class DualCMPCoordinator:
                 if hev is not None:
                     helper_evs[h.helper_idx] = hev
 
-        # 4. Run primary's hybrid GPU LRU + EPYC CPU tail misses in parallel!
+        # 3. Run primary's hybrid GPU LRU + EPYC CPU tail misses in parallel!
+        p_moe_g = self._p_moe_graphs.get((layer_id, buf_id, M))
         if prof:
             t_local_start = torch.cuda.Event(enable_timing=True)
             t_local_start.record(primary_stream)
         else:
             t_local_start = None
-        local_out = experts_layer.routed_forward(x, local_w, local_ids)
+        if p_moe_g is not None:
+            p_moe_g.replay()
+            local_out = self.p_local_out[buf_id][:M]
+        else:
+            px_in = self.p_x[buf_id][:M].clone() if d2h_g is not None else x
+            pids_in = self.p_ids[buf_id][:M] if d2h_g is not None else ids
+            pw_in = self.p_w[buf_id][:M] if d2h_g is not None else weights
+            remote = self.remote_mask[layer_id][pids_in.long()]
+            local_w = pw_in.masked_fill(remote, 0.0)
+            local_ids = pids_in.masked_fill(remote, -1).to(torch.int32).contiguous()
+            local_out = experts_layer.routed_forward(px_in, local_w, local_ids)
+            if active_helpers and ((tuple(h.helper_idx for h in active_helpers), buf_id, M) in self._p_red_graphs):
+                self.p_local_out[buf_id][:M].copy_(local_out)
         if prof:
             t_local_done = torch.cuda.Event(enable_timing=True)
             t_local_done.record(primary_stream)
         else:
             t_local_done = None
 
-        # 5. Async stream-wait & accumulate helper partials back onto primary_stream
+        # 4. Async stream-wait & accumulate helper partials back onto primary_stream
         if not active_helpers:
-            out = local_out
+            out = local_out.clone() if p_moe_g is not None else local_out
         else:
-            acc = local_out.float()
+            mask = tuple(h.helper_idx for h in active_helpers)
+            red_g = self._p_red_graphs.get((mask, buf_id, M))
             for h in active_helpers:
                 primary_stream.wait_event(h.done_ev[buf_id])
-                h.primary_part[buf_id][:M].copy_(h.pin_out[buf_id][:M], non_blocking=True)
-                acc.add_(h.primary_part[buf_id][:M])
-                h.consumed_ev[buf_id].record(primary_stream)
-                h.has_consumed_ev[buf_id] = True
-            out = acc.to(x.dtype)
+            if red_g is not None and (p_moe_g is not None or self.p_local_out[buf_id][:M].data_ptr() != 0):
+                if p_moe_g is None:
+                    self.p_local_out[buf_id][:M].copy_(local_out)
+                red_g.replay()
+                for h in active_helpers:
+                    h.consumed_ev[buf_id].record(primary_stream)
+                    h.has_consumed_ev[buf_id] = True
+                out = self.p_final_out[buf_id][:M].clone()
+            else:
+                acc = local_out.float()
+                for h in active_helpers:
+                    h.primary_part[buf_id][:M].copy_(h.pin_out[buf_id][:M], non_blocking=True)
+                    acc.add_(h.primary_part[buf_id][:M])
+                    h.consumed_ev[buf_id].record(primary_stream)
+                    h.has_consumed_ev[buf_id] = True
+                out = acc.to(x.dtype)
 
         if prof:
             t_end = torch.cuda.Event(enable_timing=True)
@@ -1094,7 +1350,7 @@ class DualCMPCoordinator:
             self.pin_pre_ids = alloc_pinned_tensor(tokens, self.top_k, dtype=torch.int32)
             self.pin_pre_w = alloc_pinned_tensor(tokens, self.top_k, dtype=torch.float32)
         for h in self.helpers:
-            h.ensure_prefill_capacity(tokens, self.hidden_size, self.dtype)
+            h.ensure_prefill_capacity(tokens, self.hidden_size, self.dtype, top_k=self.top_k)
         self.max_prefill_tokens = tokens
 
     def _prefetch_primary_cold(self, layer_id: int) -> None:
@@ -1155,14 +1411,8 @@ class DualCMPCoordinator:
             self.primary_copy_stream.wait_event(ev)
 
         buf_id = layer_id % 2
-        # Kick current layer (if first/boundary) AND prefetch layer+1 cold experts on all 3 x16 copy streams!
+        # Kick current layer ONLY if first/format-boundary (other layers were prefetched on layer-1)
         self._prefetch_all(layer_id)
-        if layer_id + 1 < self.num_layers:
-            nxt = layer_id + 1
-            if self.layer_formats[nxt] == self.layer_formats[layer_id]:
-                self._prefetch_primary_cold(nxt)
-            for h in self.helpers:
-                h.prefetch_cold_layer(nxt, nxt % 2, self.bank_sources)
 
         # D2H activations & routing for helpers
         self.inputs_ready_ev.record(primary_stream)
@@ -1185,6 +1435,17 @@ class DualCMPCoordinator:
                 launched.append(h)
                 if hevs is not None:
                     helper_evs[h.helper_idx] = hevs
+
+        # AFTER queueing helpers' small activation H2D (recording pre_in_h2d_done_ev on each compute_stream),
+        # queue next layer's multi-hundred-MB cold weight prefetch on copy_stream waiting on pre_in_h2d_done_ev
+        # so next-layer weights never starve current-layer activation H2D on the same device!
+        if layer_id + 1 < self.num_layers:
+            nxt = layer_id + 1
+            if self.layer_formats[nxt] == self.layer_formats[layer_id]:
+                self._prefetch_primary_cold(nxt)
+            for h in self.helpers:
+                wait_ev = h.pre_in_h2d_done_ev if h.has_pre_in_h2d else None
+                h.prefetch_cold_layer(nxt, nxt % 2, self.bank_sources, wait_ev=wait_ev)
 
         # Primary computes its 1/3 cold shard from stage_views(layer_id, 0)[row_off : row_off + K]
         p_count = len(self.primary_cold[layer_id])
