@@ -221,7 +221,7 @@ def parse_dualcmp_gpus(spec_str: str) -> list[HelperSpec]:
             raise ValueError(f"Bad {_ENV_DUALCMP_GPUS} entry {item!r}; expected uuid:gib:prefill[:speed]")
         uuid_str, gib_s, prefill_s = parts[:3]
         prefill = prefill_s.strip().lower() in ("1", "true", "yes", "on")
-        speed = float(parts[3]) if len(parts) == 4 else (1.5 if "72bae46d" in uuid_str.lower() or "004c0f0f" in uuid_str.lower() else 0.74)
+        speed = float(parts[3]) if len(parts) == 4 else 1.0
         helpers.append(HelperSpec(
             uuid=uuid_str.strip(),
             static_bytes=int(float(gib_s) * (1024**3)),
