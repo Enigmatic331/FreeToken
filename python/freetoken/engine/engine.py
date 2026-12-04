@@ -1487,20 +1487,23 @@ class Engine:
         config = self.config
         rows = config.decode_rows_per_req
         verify = {}
+        spec_bs = None
         if rows > 1:
             # every decode step is a verify; the verify scratch has max_running_req rows
-            cuda_graph_bs = [
+            spec_bs = [
                 bs for bs in _determine_cuda_graph_bs(cuda_graph_bs, config.cuda_graph_max_bs, free_memory)
                 if bs <= config.max_running_req
             ]
+            cuda_graph_bs = spec_bs
             verify = dict(rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
+        dualcmp = getattr(self.model, "dualcmp_active", False)
         runner = GraphRunner(
             stream=self.stream,
             device=self.device,
             forward=self.model.forward,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=cuda_graph_bs,
-            cuda_graph_max_bs=config.cuda_graph_max_bs,
+            cuda_graph_bs=[] if dualcmp else cuda_graph_bs,
+            cuda_graph_max_bs=0 if dualcmp else config.cuda_graph_max_bs,
             free_memory=free_memory,
             max_seq_len=max_seq_len,
             dummy_req=self.dummy_req,
@@ -1511,7 +1514,8 @@ class Engine:
             **verify,
         )
         if self.spec is not None:
-            self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
+            draft_bs = spec_bs if (dualcmp and spec_bs is not None) else runner.graph_bs_list
+            self.spec.capture_graphs(draft_bs, runner.graph_pool)
         return runner
 
     def _prepare_verify_batch(self, batch: Batch) -> None:

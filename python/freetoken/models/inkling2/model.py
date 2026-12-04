@@ -130,6 +130,7 @@ class Inkling2MoE(BaseOP):
         self.route_scale = args.route_scale
         self.router_weight = torch.empty(args.num_experts, args.hidden_size)
         self.router_bias = torch.empty(args.num_experts, dtype=torch.float32)
+        self._dualcmp = None
         self.experts = make_moe_layer(
             config,
             layer_id=layer_id,
@@ -145,8 +146,13 @@ class Inkling2MoE(BaseOP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = bf16_linear(x, self.router_weight, out_dtype=torch.float32)
         weights, ids = fused_topk_sigmoid(logits, self.router_bias, self.top_k, renormalize=True, routed_scale=self.route_scale)
-        if _ROUTE_TRACE_OUT and not get_global_ctx().batch.is_prefill:
+        is_prefill = get_global_ctx().batch.is_prefill
+        if _ROUTE_TRACE_OUT and not is_prefill:
             _record_route_trace(self.layer_id, self.num_layers, self.num_experts, ids)
+        if self._dualcmp is not None:
+            if is_prefill:
+                return self._dualcmp.forward_prefill(self.layer_id, x, weights, ids)
+            return self._dualcmp.forward_decode(self.layer_id, self.experts, x, weights, ids)
         return self.experts.routed_forward(x, weights, ids)
 
 
@@ -314,7 +320,19 @@ class Inkling2LoopForCausalLM(BaseLLMModel):
         args: Inkling2Args = config.inkling2_args
         self.lm_head = ParallelLMHead(num_embeddings=args.unpadded_vocab_size, embedding_dim=args.hidden_size, prefix="lm_head")
         self._softcap = args.final_logit_softcap
+        self.dualcmp_active = False
+        self._dualcmp_coord = None
         super().__init__()
+
+    def prepare_for_runtime(self) -> None:
+        from .dualcmp_ep import maybe_create_dualcmp_coordinator
+
+        coord = maybe_create_dualcmp_coordinator(self)
+        if coord is not None:
+            for layer in self.model.layers.op_list:
+                layer.mlp._dualcmp = coord
+            self._dualcmp_coord = coord
+            self.dualcmp_active = True
 
     def forward(self) -> torch.Tensor:
         logits = self.lm_head.forward(self.model.forward(get_global_ctx().batch.input_ids)).float()
