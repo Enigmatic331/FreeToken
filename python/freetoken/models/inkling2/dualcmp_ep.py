@@ -38,6 +38,27 @@ _ENV_PLACEMENT = "FREETOKEN_INKLING2_PLACEMENT"
 _ENV_ROUTE_COUNTS = "FREETOKEN_INKLING2_ROUTE_COUNTS"
 _ENV_DUALCMP_GPUS = "FREETOKEN_INKLING2_DUALCMP_GPUS"
 _ENV_COLD_WEIGHTS = "FREETOKEN_INKLING2_COLD_WEIGHTS"
+_ENV_MXFP8_MISS_WEIGHT = "FREETOKEN_INKLING2_MXFP8_MISS_WEIGHT"
+_ENV_HELPER_DECODE_GEMM = "FREETOKEN_INKLING2_HELPER_DECODE_GEMM"
+_ENV_PROFILE = "FREETOKEN_INKLING2_DUALCMP_PROFILE"
+
+
+def _parse_helper_decode_thresh(is_sm80: bool) -> int:
+    default = 16 if is_sm80 else 32
+    raw = os.environ.get(_ENV_HELPER_DECODE_GEMM, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return default
+    return int(raw)
+
+
+def _ev_ms(ev0: torch.cuda.Event | None, ev1: torch.cuda.Event | None) -> float:
+    if ev0 is None or ev1 is None:
+        return 0.0
+    return float(ev0.elapsed_time(ev1))
 
 
 @dataclass(frozen=True)
@@ -120,14 +141,20 @@ def build_placement(
     budgets: dict[int, int],
     speed: dict[int, float],
     per_layer_cap: int | None = None,
+    miss_weights: list[float] | None = None,
 ) -> StaticPlacement:
-    """Greedy static placement optimizing decoded routes per VRAM byte across heterogeneous GPUs."""
+    """Greedy static placement optimizing latency-weighted decoded routes per VRAM byte across heterogeneous GPUs."""
     L, E = counts.shape
     ranks = tuple(sorted(budgets))
     total = sum(budgets.values())
     c = counts.double()
     order = sorted(
-        ((-float(c[l, e]) / row_bytes[l], l, e) for l in range(L) for e in range(E) if c[l, e] > 0)
+        (
+            (-float(c[l, e]) * (miss_weights[l] if miss_weights is not None else 1.0) / row_bytes[l], l, e)
+            for l in range(L)
+            for e in range(E)
+            if c[l, e] > 0
+        )
     )
     picked: dict[int, list[int]] = {l: [] for l in range(L)}
     used = 0
@@ -336,6 +363,9 @@ class _HelperDevice:
         self.layer_formats = layer_formats
         self.primary_device = primary_device
         self.prefill_stream = spec.prefill_stream
+        cap = torch.cuda.get_device_capability(self.device)
+        self.is_sm80 = (cap == (8, 0))
+        self.decode_gemm_thresh = _parse_helper_decode_thresh(self.is_sm80)
 
         with torch.cuda.device(self.device):
             self.compute_stream = torch.cuda.Stream(device=self.device)
@@ -493,11 +523,15 @@ class _HelperDevice:
         apply_router_weight_on_input: bool,
         act_alpha: float,
         act_limit: float,
-    ) -> None:
+        profile: bool = False,
+    ) -> tuple[torch.cuda.Event, torch.cuda.Event] | None:
         banks = self.static_banks[layer_id]
         if banks is None:
-            return
+            return None
         with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
+            h_start = torch.cuda.Event(enable_timing=True) if profile else None
+            if h_start is not None:
+                h_start.record(self.compute_stream)
             self.compute_stream.wait_event(pin_ready_ev)
             dx = self.dev_x[buf_id][:rows]
             dids = self.dev_ids[buf_id][:rows]
@@ -511,16 +545,22 @@ class _HelperDevice:
             # Map global expert ID -> static local slot (-1 for experts not on this helper)
             slots = self.slot_table[layer_id][dids.long()].to(torch.int32)
             if self.layer_formats[layer_id] == "nvfp4":
-                out = fused_experts_decode_nvfp4_marlin(
-                    dx,
-                    banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"],
-                    banks["down"], banks["down_scale"], banks["down_global"],
-                    dw, slots,
-                    activation=activation,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    act_alpha=act_alpha,
-                    act_limit=act_limit,
-                )
+                if self.decode_gemm_thresh > 0 and rows >= self.decode_gemm_thresh:
+                    out = _prefill_masked_nvfp4(
+                        dx, banks, dw, slots, self.static_counts[layer_id], self.num_experts,
+                        activation, apply_router_weight_on_input, act_alpha, act_limit,
+                    )
+                else:
+                    out = fused_experts_decode_nvfp4_marlin(
+                        dx,
+                        banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"],
+                        banks["down"], banks["down_scale"], banks["down_global"],
+                        dw, slots,
+                        activation=activation,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        act_alpha=act_alpha,
+                        act_limit=act_limit,
+                    )
             else:
                 out = fused_experts_decode_mxfp8(
                     dx,
@@ -534,8 +574,13 @@ class _HelperDevice:
             if self.has_consumed_ev[buf_id]:
                 self.compute_stream.wait_event(self.consumed_ev[buf_id])
             self.pin_out[buf_id][:rows].copy_(out, non_blocking=True)
+            h_done = None
+            if h_start is not None:
+                h_done = torch.cuda.Event(enable_timing=True)
+                h_done.record(self.compute_stream)
             self.done_ev[buf_id].record(self.compute_stream)
             self.has_done_ev[buf_id] = True
+            return (h_start, h_done) if h_start is not None and h_done is not None else None
 
     def launch_prefill(
         self,
@@ -551,12 +596,18 @@ class _HelperDevice:
         apply_router_weight_on_input: bool,
         act_alpha: float,
         act_limit: float,
-    ) -> bool:
+        profile: bool = False,
+    ) -> tuple[bool, dict[str, torch.cuda.Event | None] | None]:
         has_static = self.static_counts[layer_id] > 0
         has_cold = self.prefill_stream and self.cold_counts[layer_id] > 0
         if not has_static and not has_cold:
-            return False
+            return False, None
         with torch.cuda.device(self.device), torch.cuda.stream(self.compute_stream):
+            prof_evs: dict[str, torch.cuda.Event | None] | None = None
+            if profile:
+                ev_s = torch.cuda.Event(enable_timing=True)
+                ev_s.record(self.compute_stream)
+                prof_evs = {"h_start": ev_s, "h_static_done": None, "h_cold_wait_done": None, "h_done": None}
             self.compute_stream.wait_event(pin_ready_ev)
             dx = self.dev_pre_x[:rows]
             dx.copy_(pin_x[:rows], non_blocking=True)
@@ -580,12 +631,20 @@ class _HelperDevice:
                         dx, sb, dw, s_slots, self.static_counts[layer_id], self.num_experts,
                         activation, act_alpha, act_limit,
                     )
+            if prof_evs is not None:
+                ev_sd = torch.cuda.Event(enable_timing=True)
+                ev_sd.record(self.compute_stream)
+                prof_evs["h_static_done"] = ev_sd
 
             # Cold shard experts (already streaming in parallel on copy_stream!)
             if has_cold:
                 assert self.cold_slot_table is not None
                 if self.cold_buf_layer[buf_id] == layer_id:
                     self.compute_stream.wait_event(self.cold_ready_ev[buf_id])
+                if prof_evs is not None:
+                    ev_cw = torch.cuda.Event(enable_timing=True)
+                    ev_cw.record(self.compute_stream)
+                    prof_evs["h_cold_wait_done"] = ev_cw
                 c_views = self.cold_views(layer_id, buf_id, bank_sources)
                 c_slots = self.cold_slot_table[layer_id][dids.long()].to(torch.int32)
                 if is_nvfp4:
@@ -607,8 +666,12 @@ class _HelperDevice:
 
             assert total_out is not None
             self.pin_pre_out[:rows].copy_(total_out, non_blocking=True)
+            if prof_evs is not None:
+                ev_d = torch.cuda.Event(enable_timing=True)
+                ev_d.record(self.compute_stream)
+                prof_evs["h_done"] = ev_d
             self.pre_done_ev.record(self.compute_stream)
-        return True
+        return True, prof_evs
 
 
 def _split_cold_experts(
@@ -752,6 +815,13 @@ class DualCMPCoordinator:
         self.max_decode_rows = max_decode_rows
         self.max_prefill_tokens = max_prefill_tokens
         self._decode_step = 0
+        self.profile_enabled = os.environ.get(_ENV_PROFILE, "").strip() == "1"
+        self._prof_dec_passes: list[tuple[int, list[dict]]] = []
+        self._prof_dec_cur: list[dict] = []
+        self._prof_dec_cur_m: int | None = None
+        self._prof_dec_steps = 0
+        self._prof_pre_cur: list[dict] = []
+        self._prof_pre_cur_m: int | None = None
 
         self.helpers: list[_HelperDevice] = [
             _HelperDevice(
@@ -799,6 +869,113 @@ class DualCMPCoordinator:
                 h.has_consumed_ev = [False, False]
         self.max_decode_rows = rows
 
+    def _flush_decode_profile(self) -> None:
+        if not self._prof_dec_passes:
+            return
+        torch.cuda.synchronize(self.primary_device)
+        for h in self.helpers:
+            torch.cuda.synchronize(h.device)
+
+        def summarize(records: list[dict]) -> dict[str, float]:
+            n = max(1, len(records))
+            sums = {k: 0.0 for k in ("non_moe", "d2h", "h0", "h1", "h2", "primary", "reduce", "moe", "tot")}
+            for rec in records:
+                prev_end = rec["prev_end"]
+                non_moe = _ev_ms(prev_end, rec["t_start"])
+                d2h = _ev_ms(rec["t_start"], rec["t_d2h"])
+                prim = _ev_ms(rec["t_local_start"], rec["t_local_done"])
+                red = _ev_ms(rec["t_local_done"], rec["t_end"])
+                moe = _ev_ms(rec["t_start"], rec["t_end"])
+                sums["non_moe"] += non_moe
+                sums["d2h"] += d2h
+                sums["primary"] += prim
+                sums["reduce"] += red
+                sums["moe"] += moe
+                sums["tot"] += non_moe + moe
+                for h_idx, h_key in enumerate(("h0", "h1", "h2")):
+                    hs_hd = rec["helpers"].get(h_idx)
+                    if hs_hd is not None:
+                        sums[h_key] += _ev_ms(hs_hd[0], hs_hd[1])
+            return {k: v / n for k, v in sums.items()}
+
+        all_recs = [rec for _, recs in self._prof_dec_passes for rec in recs]
+        nv = summarize([r for r in all_recs if r["fmt"] == "nvfp4"])
+        mx = summarize([r for r in all_recs if r["fmt"] == "mxfp8"])
+        full = summarize(all_recs)
+        ms = [m for m, _ in self._prof_dec_passes]
+        n_layers = max(len(recs) for _, recs in self._prof_dec_passes)
+
+        def fmt_line(tag: str, d: dict[str, float]) -> str:
+            return (
+                f"{tag}(non_moe={d['non_moe']:.2f} d2h={d['d2h']:.2f} h0={d['h0']:.2f} "
+                f"h1={d['h1']:.2f} h2={d['h2']:.2f} prim={d['primary']:.2f} "
+                f"red={d['reduce']:.2f} moe={d['moe']:.2f} tot={d['tot']:.2f})"
+            )
+
+        logger.info_rank0(
+            f"DUALCMP_PROFILE decode steps={len(self._prof_dec_passes)} M={min(ms)}..{max(ms)} | "
+            f"{fmt_line('L0-39', nv)} | {fmt_line('L40-47', mx)} | "
+            f"sum_{n_layers}L(non_moe={full['non_moe']*n_layers:.1f} moe={full['moe']*n_layers:.1f} tot={full['tot']*n_layers:.1f}ms)"
+        )
+        self._prof_dec_passes.clear()
+
+    def _flush_prefill_profile(self, M: int) -> None:
+        if not self._prof_pre_cur:
+            return
+        torch.cuda.synchronize(self.primary_device)
+        for h in self.helpers:
+            torch.cuda.synchronize(h.device)
+
+        def summarize(records: list[dict]) -> dict[str, float]:
+            n = max(1, len(records))
+            keys = ("non_moe", "p_wait", "p_comp", "h0_tot", "h1_stat", "h1_cwait", "h1_cold", "h2_stat", "h2_cwait", "h2_cold", "reduce", "moe", "tot")
+            sums = {k: 0.0 for k in keys}
+            for rec in records:
+                non_moe = _ev_ms(rec["prev_end"], rec["t_start"])
+                pw_end = rec["t_p_wait_done"] or rec["t_start"]
+                p_wait = _ev_ms(rec["t_start"], pw_end)
+                p_comp = _ev_ms(pw_end, rec["t_p_comp_done"])
+                red = _ev_ms(rec["t_p_comp_done"], rec["t_end"])
+                moe = _ev_ms(rec["t_start"], rec["t_end"])
+                sums["non_moe"] += non_moe
+                sums["p_wait"] += p_wait
+                sums["p_comp"] += p_comp
+                sums["reduce"] += red
+                sums["moe"] += moe
+                sums["tot"] += non_moe + moe
+                h0 = rec["helpers"].get(0)
+                if h0 is not None:
+                    sums["h0_tot"] += _ev_ms(h0["h_start"], h0["h_done"])
+                for idx, pfx in ((1, "h1"), (2, "h2")):
+                    hd = rec["helpers"].get(idx)
+                    if hd is not None:
+                        s_done = hd["h_static_done"]
+                        cw_done = hd["h_cold_wait_done"]
+                        sums[f"{pfx}_stat"] += _ev_ms(hd["h_start"], s_done)
+                        sums[f"{pfx}_cwait"] += _ev_ms(s_done, cw_done)
+                        sums[f"{pfx}_cold"] += _ev_ms(cw_done or s_done, hd["h_done"])
+            return {k: v / n for k, v in sums.items()}
+
+        nv = summarize([r for r in self._prof_pre_cur if r["fmt"] == "nvfp4"])
+        mx = summarize([r for r in self._prof_pre_cur if r["fmt"] == "mxfp8"])
+        full = summarize(self._prof_pre_cur)
+        nl = len(self._prof_pre_cur)
+
+        def fmt_line(tag: str, d: dict[str, float]) -> str:
+            return (
+                f"{tag}(non={d['non_moe']:.1f} pw={d['p_wait']:.1f} pc={d['p_comp']:.1f} "
+                f"h0={d['h0_tot']:.1f} h1=[s={d['h1_stat']:.1f},w={d['h1_cwait']:.1f},c={d['h1_cold']:.1f}] "
+                f"h2=[s={d['h2_stat']:.1f},w={d['h2_cwait']:.1f},c={d['h2_cold']:.1f}] "
+                f"red={d['reduce']:.1f} moe={d['moe']:.1f} tot={d['tot']:.1f})"
+            )
+
+        logger.info_rank0(
+            f"DUALCMP_PROFILE prefill M={M} | {fmt_line('L0-39', nv)} | {fmt_line('L40-47', mx)} | "
+            f"sum_{nl}L(non={full['non_moe']*nl:.1f} moe={full['moe']*nl:.1f} tot={full['tot']*nl:.1f}ms)"
+        )
+        self._prof_pre_cur.clear()
+        self._prof_pre_cur_m = None
+
     def forward_decode(self, layer_id: int, experts_layer, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         M = x.shape[0]
         if M > self.max_decode_rows:
@@ -808,6 +985,16 @@ class DualCMPCoordinator:
 
         primary_stream = torch.cuda.current_stream(self.primary_device)
         activation, apply_w, alpha, limit = self.layer_params[layer_id]
+        prof = self.profile_enabled
+        if prof:
+            if layer_id == 0:
+                self._prof_dec_cur = []
+                self._prof_dec_cur_m = M
+            t_start = torch.cuda.Event(enable_timing=True)
+            t_start.record(primary_stream)
+            t_d2h = torch.cuda.Event(enable_timing=True)
+        else:
+            t_start = t_d2h = None
 
         # 1. Start async D2H of (x, ids, weights) onto pinned double buffer buf_id
         self.inputs_ready_ev.record(primary_stream)
@@ -820,6 +1007,8 @@ class DualCMPCoordinator:
             self.pin_ids[buf_id][:M].copy_(ids, non_blocking=True)
             self.pin_w[buf_id][:M].copy_(weights, non_blocking=True)
             self.pin_ready_ev[buf_id].record(self.d2h_stream)
+            if t_d2h is not None:
+                t_d2h.record(self.d2h_stream)
 
         # 2. Mask out remotely handled experts on primary stream without CPU sync
         remote = self.remote_mask[layer_id][ids.long()]
@@ -829,25 +1018,63 @@ class DualCMPCoordinator:
         # 3. Enqueue helper GPUs asynchronously behind pin_ready_ev[buf_id]
         px, pids, pw, prev_ev = self.pin_x[buf_id], self.pin_ids[buf_id], self.pin_w[buf_id], self.pin_ready_ev[buf_id]
         active_helpers: list[_HelperDevice] = []
+        helper_evs: dict[int, tuple[torch.cuda.Event, torch.cuda.Event]] = {}
         for h in self.helpers:
             if h.static_counts[layer_id] > 0:
-                h.launch_decode(layer_id, buf_id, M, px, pids, pw, prev_ev, activation, apply_w, alpha, limit)
+                hev = h.launch_decode(
+                    layer_id, buf_id, M, px, pids, pw, prev_ev, activation, apply_w, alpha, limit, profile=prof,
+                )
                 active_helpers.append(h)
+                if hev is not None:
+                    helper_evs[h.helper_idx] = hev
 
         # 4. Run primary's hybrid GPU LRU + EPYC CPU tail misses in parallel!
+        if prof:
+            t_local_start = torch.cuda.Event(enable_timing=True)
+            t_local_start.record(primary_stream)
+        else:
+            t_local_start = None
         local_out = experts_layer.routed_forward(x, local_w, local_ids)
+        if prof:
+            t_local_done = torch.cuda.Event(enable_timing=True)
+            t_local_done.record(primary_stream)
+        else:
+            t_local_done = None
 
         # 5. Async stream-wait & accumulate helper partials back onto primary_stream
         if not active_helpers:
-            return local_out
-        acc = local_out.float()
-        for h in active_helpers:
-            primary_stream.wait_event(h.done_ev[buf_id])
-            h.primary_part[buf_id][:M].copy_(h.pin_out[buf_id][:M], non_blocking=True)
-            acc.add_(h.primary_part[buf_id][:M])
-            h.consumed_ev[buf_id].record(primary_stream)
-            h.has_consumed_ev[buf_id] = True
-        return acc.to(x.dtype)
+            out = local_out
+        else:
+            acc = local_out.float()
+            for h in active_helpers:
+                primary_stream.wait_event(h.done_ev[buf_id])
+                h.primary_part[buf_id][:M].copy_(h.pin_out[buf_id][:M], non_blocking=True)
+                acc.add_(h.primary_part[buf_id][:M])
+                h.consumed_ev[buf_id].record(primary_stream)
+                h.has_consumed_ev[buf_id] = True
+            out = acc.to(x.dtype)
+
+        if prof:
+            t_end = torch.cuda.Event(enable_timing=True)
+            t_end.record(primary_stream)
+            prev_end = self._prof_dec_cur[-1]["t_end"] if self._prof_dec_cur else None
+            self._prof_dec_cur.append({
+                "fmt": self.layer_formats[layer_id],
+                "prev_end": prev_end,
+                "t_start": t_start,
+                "t_d2h": t_d2h,
+                "t_local_start": t_local_start,
+                "t_local_done": t_local_done,
+                "t_end": t_end,
+                "helpers": helper_evs,
+            })
+            if layer_id == self.num_layers - 1 and len(self._prof_dec_cur) == self.num_layers:
+                self._prof_dec_steps += 1
+                self._prof_dec_passes.append((M, self._prof_dec_cur))
+                self._prof_dec_cur = []
+                if self._prof_dec_steps % 40 == 0:
+                    self._flush_decode_profile()
+        return out
 
     def _begin_prefill(self, primary_stream: torch.cuda.Stream) -> None:
         # release_prefill_layer() zeroes primary's stage buffer 0 at layer_id == num_layers - 1,
@@ -907,6 +1134,15 @@ class DualCMPCoordinator:
             self._ensure_prefill_buf_capacity(M)
 
         primary_stream = torch.cuda.current_stream(self.primary_device)
+        prof = self.profile_enabled and M >= 1024
+        if prof:
+            if layer_id == 0:
+                self._prof_pre_cur = []
+                self._prof_pre_cur_m = M
+            t_start = torch.cuda.Event(enable_timing=True)
+            t_start.record(primary_stream)
+        else:
+            t_start = None
         if layer_id == 0:
             self._begin_prefill(primary_stream)
         elif self.layer_formats[layer_id] != self.layer_formats[layer_id - 1]:
@@ -939,18 +1175,26 @@ class DualCMPCoordinator:
 
         activation, apply_w, alpha, limit = self.layer_params[layer_id]
         launched: list[_HelperDevice] = []
+        helper_evs: dict[int, dict[str, torch.cuda.Event | None]] = {}
         for h in self.helpers:
-            if h.launch_prefill(
+            ok, hevs = h.launch_prefill(
                 layer_id, buf_id, M, self.pin_pre_x, self.pin_pre_ids, self.pin_pre_w, self.pin_pre_ready_ev,
-                self.bank_sources, activation, apply_w, alpha, limit,
-            ):
+                self.bank_sources, activation, apply_w, alpha, limit, profile=prof,
+            )
+            if ok:
                 launched.append(h)
+                if hevs is not None:
+                    helper_evs[h.helper_idx] = hevs
 
         # Primary computes its 1/3 cold shard from stage_views(layer_id, 0)[row_off : row_off + K]
         p_count = len(self.primary_cold[layer_id])
+        t_p_wait_done = None
         if p_count > 0:
             row_off = buf_id * (self.num_experts // 2)
             primary_stream.wait_event(self.p_cold_ready_ev[buf_id])
+            if prof:
+                t_p_wait_done = torch.cuda.Event(enable_timing=True)
+                t_p_wait_done.record(primary_stream)
             views = self.offload_cache.stage_views(layer_id, 0)
             p_banks = {
                 cname: v[row_off : row_off + p_count] if v.numel() > 0 else v[:p_count]
@@ -973,6 +1217,12 @@ class DualCMPCoordinator:
         else:
             local_out = torch.zeros_like(x)
 
+        if prof:
+            t_p_comp_done = torch.cuda.Event(enable_timing=True)
+            t_p_comp_done.record(primary_stream)
+        else:
+            t_p_comp_done = None
+
         if launched:
             acc = local_out.float()
             for h in launched:
@@ -983,6 +1233,22 @@ class DualCMPCoordinator:
             out = acc.to(x.dtype)
         else:
             out = local_out
+
+        if prof:
+            t_end = torch.cuda.Event(enable_timing=True)
+            t_end.record(primary_stream)
+            prev_end = self._prof_pre_cur[-1]["t_end"] if self._prof_pre_cur else None
+            self._prof_pre_cur.append({
+                "fmt": self.layer_formats[layer_id],
+                "prev_end": prev_end,
+                "t_start": t_start,
+                "t_p_wait_done": t_p_wait_done,
+                "t_p_comp_done": t_p_comp_done,
+                "t_end": t_end,
+                "helpers": helper_evs,
+            })
+            if layer_id == self.num_layers - 1 and len(self._prof_pre_cur) == self.num_layers:
+                self._flush_prefill_profile(M)
 
         # At last layer, clean offload_cache stage_dirty[0] so subsequent decode steps never read stale stage bytes
         if layer_id == self.num_layers - 1:
@@ -1022,7 +1288,13 @@ def maybe_create_dualcmp_coordinator(model) -> DualCMPCoordinator | None:
         ]
         budgets = {i: sp.static_bytes for i, sp in enumerate(specs)}
         speeds = {i: sp.speed for i, sp in enumerate(specs)}
-        placement = build_placement(counts, row_bytes, budgets, speeds)
+        mw_raw = os.environ.get(_ENV_MXFP8_MISS_WEIGHT, "").strip()
+        miss_weights = (
+            [float(mw_raw) if layer.mlp.experts.quant_method.kernel.cpu_format == "mxfp8" else 1.0 for layer in layers]
+            if mw_raw
+            else None
+        )
+        placement = build_placement(counts, row_bytes, budgets, speeds, miss_weights=miss_weights)
         if place_path:
             placement.to_json(place_path, row_bytes=row_bytes, helper_uuids=[sp.uuid for sp in specs])
 

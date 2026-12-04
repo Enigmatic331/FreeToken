@@ -54,7 +54,7 @@ def _flush_route_trace() -> None:
 
 
 def _record_route_trace(layer_id: int, num_layers: int, num_experts: int, ids: torch.Tensor) -> None:
-    global _TRACE_COUNTS, _TRACE_ONES, _TRACE_ATEXIT_REGISTERED
+    global _TRACE_COUNTS, _TRACE_ONES, _TRACE_FLUSH_STEPS, _TRACE_ATEXIT_REGISTERED
     if not _ROUTE_TRACE_OUT:
         return
     if _TRACE_COUNTS is None:
@@ -65,6 +65,10 @@ def _record_route_trace(layer_id: int, num_layers: int, num_experts: int, ids: t
             _TRACE_ATEXIT_REGISTERED = True
     flat = ids.reshape(-1).long()
     _TRACE_COUNTS[layer_id].scatter_add_(0, flat, _TRACE_ONES[: flat.numel()])
+    if layer_id == num_layers - 1:
+        _TRACE_FLUSH_STEPS += 1
+        if _TRACE_FLUSH_STEPS % 50 == 0:
+            _flush_route_trace()
 
 
 class Inkling2MessageGates(BaseOP):
