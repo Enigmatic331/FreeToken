@@ -21,6 +21,7 @@ from freetoken.models.config import ModelConfig
 from .config import Inkling2Args
 
 MTP_FILE = "mtp.safetensors"
+_MIX_CHUNK = 2048
 
 DRAFT_LAYER_TENSORS = (
     "dflare_norm.weight", "input_layernorm.weight", "post_attention_layernorm.weight",
@@ -240,7 +241,14 @@ class Inkling2DSparkDraft:
     def mix(self, features: torch.Tensor, row: int, weight: torch.Tensor) -> torch.Tensor:
         """RMSNorm of the ``fuse_alpha[row]``-weighted sum of the taps in ``features [n, taps*H]``, in fp32."""
         c = self.config
-        taps = features.view(features.shape[0], c.num_taps, c.hidden_size).float()
+        n = features.shape[0]
+        if n > _MIX_CHUNK:
+            out = torch.empty((n, c.hidden_size), dtype=self.dtype, device=features.device)
+            for lo in range(0, n, _MIX_CHUNK):
+                hi = min(n, lo + _MIX_CHUNK)
+                out[lo:hi] = self.mix(features[lo:hi], row, weight)
+            return out
+        taps = features.view(n, c.num_taps, c.hidden_size).float()
         mixed = (taps * self.fuse_alpha[row].float()[None, :, None]).sum(1)
         return (mixed * torch.rsqrt(mixed.pow(2).mean(-1, keepdim=True) + c.rms_norm_eps) * weight.float()).to(self.dtype)
 

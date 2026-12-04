@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_CONTEXT_KV_CHUNK = 2048
+
 
 class DSparkFeatureSink:
     """The tapped visits' outputs and the final hidden of every row, side by side in ``buffer [rows, taps*H]``."""
@@ -196,9 +198,18 @@ class DSparkProposer(Proposer):
 
     def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor) -> None:
         kv = self.ctx.kv_cache
-        for i in range(self.draft_config.num_layers):
-            k, v = self.draft.context_kv(i, features, positions)
-            kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
+        n = features.shape[0]
+        if n <= _CONTEXT_KV_CHUNK:
+            for i in range(self.draft_config.num_layers):
+                k, v = self.draft.context_kv(i, features, positions)
+                kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
+            return
+        for lo in range(0, n, _CONTEXT_KV_CHUNK):
+            hi = min(n, lo + _CONTEXT_KV_CHUNK)
+            f_chunk, p_chunk, o_chunk = features[lo:hi], positions[lo:hi], out_loc[lo:hi]
+            for i in range(self.draft_config.num_layers):
+                k, v = self.draft.context_kv(i, f_chunk, p_chunk)
+                kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), o_chunk, self.kv_base + i)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Context K/V of every chunk row, and each request's Markov context from its last row."""
