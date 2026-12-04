@@ -277,7 +277,7 @@ def _gluon_prefill(device_index: int):
     from freetoken.kernel import gluon
 
     cc = torch.cuda.get_device_capability(device_index)
-    if cc not in ((12, 0), (8, 9)) or not gluon.available():
+    if cc not in ((12, 0), (8, 9), (8, 0)) or not gluon.available():
         return None
     if cc == (12, 0):
         from freetoken.kernel.gluon.nvfp4.moe import sm120

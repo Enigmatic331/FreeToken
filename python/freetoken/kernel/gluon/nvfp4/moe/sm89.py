@@ -16,6 +16,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
+from freetoken.kernel.triton.e4m3_compat import e4m3_native
+
 from ..utils import e2m1x8_bf16x2, scale_bf16x2
 
 # 4x4 transpose across each 4-lane group (lid = laneid & 3):
@@ -119,6 +121,7 @@ def _prefill_nvfp4_moe_sm89_kernel(
     S_LOAD_LAYOUT: gl.constexpr,
     MUL_ROUTED_WEIGHT: gl.constexpr,
     top_k: gl.constexpr,
+    NATIVE_E4M3: gl.constexpr = True,
 ):
     BM: gl.constexpr = BLOCK_SIZE_M
     BN: gl.constexpr = BLOCK_SIZE_N
@@ -208,7 +211,7 @@ def _prefill_nvfp4_moe_sm89_kernel(
             q = gl.reshape(w32_bufs.index(cs).slice(k32 * 4, 4, dim=1).load(W_LOAD_LAYOUT), [BN, 2, 2]).to(gl.uint32, bitcast=True)
             q = gl.convert_layout(q, W3_LAYOUT, assert_trivial=True)
             s = s_bufs.index(cs).slice(k32 * 2, 2, dim=1).load(S_LOAD_LAYOUT)
-            s2 = gl.expand_dims(scale_bf16x2(s), 2)
+            s2 = gl.expand_dims(scale_bf16x2(s, NATIVE_E4M3=NATIVE_E4M3), 2)
 
             w0, w1, w2, w3 = e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL=False)
             r0, r1, r2, r3 = gl.inline_asm_elementwise(
@@ -312,5 +315,6 @@ def prefill_gemm(
         S_LOAD_LAYOUT=ls,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
+        NATIVE_E4M3=e4m3_native(a.device.index),
         num_warps=num_warps,
     )

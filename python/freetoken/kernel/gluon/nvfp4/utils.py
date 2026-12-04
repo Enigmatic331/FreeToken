@@ -26,10 +26,17 @@ def prmt(a, b, sel: gl.constexpr):
 
 
 @gluon.jit
-def scale_bf16x2(s):
+def scale_bf16x2(s, NATIVE_E4M3: gl.constexpr = True):
     """e4m3 scale bytes -> bf16x2 words holding scale * 2^118 twice."""
     # 2^118 * the 2^-126 of e2m1x8_bf16x2 leaves 2^-8 for the caller to undo; every step is exact in bf16
-    s = (s.to(gl.float8e4nv, bitcast=True).to(gl.float32) * 3.3230699894622794e35).to(gl.bfloat16)
+    if NATIVE_E4M3:
+        s = (s.to(gl.float8e4nv, bitcast=True).to(gl.float32) * 3.3230699894622794e35).to(gl.bfloat16)
+    else:
+        # Pre-sm_89 GPUs (sm_80) lack float8e4nv cvt: rebase e4m3 via fp16 subnormal/normal layout (* 2^-8),
+        # multiplying by 2^(118 + 8) = 2^126 so downstream epilogue * 256.0 matches NATIVE_E4M3 identically.
+        u = s.to(gl.uint16)
+        h = ((u & 0x80) << 8) | ((u & 0x7F) << 7)
+        s = (h.to(gl.float16, bitcast=True).to(gl.float32) * 8.5070591730234615e37).to(gl.bfloat16)
     s = s.to(gl.uint16, bitcast=True).to(gl.uint32)
     return s | (s << 16)
 
