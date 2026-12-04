@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import atexit
+import json
 import math
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,6 +29,41 @@ if TYPE_CHECKING:
 
 # loop-pass prefill chunks of at least this many tokens mix message rows and run the attention gates one at a time, to bound their fp32 temporaries
 _SPLIT_TOKENS = 2048
+
+_ROUTE_TRACE_OUT = os.environ.get("FREETOKEN_INKLING2_ROUTE_TRACE_OUT", "").strip()
+_TRACE_COUNTS: torch.Tensor | None = None
+_TRACE_ONES: torch.Tensor | None = None
+_TRACE_FLUSH_STEPS = 0
+_TRACE_ATEXIT_REGISTERED = False
+
+
+def _flush_route_trace() -> None:
+    if not _ROUTE_TRACE_OUT or _TRACE_COUNTS is None:
+        return
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        out = Path(_ROUTE_TRACE_OUT)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"counts": _TRACE_COUNTS.detach().cpu().tolist()}))
+        os.replace(tmp, out)
+    except Exception:
+        pass
+
+
+def _record_route_trace(layer_id: int, num_layers: int, num_experts: int, ids: torch.Tensor) -> None:
+    global _TRACE_COUNTS, _TRACE_ONES, _TRACE_ATEXIT_REGISTERED
+    if not _ROUTE_TRACE_OUT:
+        return
+    if _TRACE_COUNTS is None:
+        _TRACE_COUNTS = torch.zeros((num_layers, num_experts), dtype=torch.int64, device=ids.device)
+        _TRACE_ONES = torch.ones((4096,), dtype=torch.int64, device=ids.device)
+        if not _TRACE_ATEXIT_REGISTERED:
+            atexit.register(_flush_route_trace)
+            _TRACE_ATEXIT_REGISTERED = True
+    flat = ids.reshape(-1).long()
+    _TRACE_COUNTS[layer_id].scatter_add_(0, flat, _TRACE_ONES[: flat.numel()])
 
 
 class Inkling2MessageGates(BaseOP):
@@ -83,6 +122,9 @@ class Inkling2MoE(BaseOP):
     """fp32 sigmoid router with a selection-only bias; the chosen scores, renormalized and scaled, weight the experts."""
 
     def __init__(self, config: ModelConfig, args: Inkling2Args, layer_id: int, *, prefix: str):
+        self.layer_id = layer_id
+        self.num_layers = args.num_layers
+        self.num_experts = args.num_experts
         self.top_k = args.top_k
         self.route_scale = args.route_scale
         self.router_weight = torch.empty(args.num_experts, args.hidden_size)
@@ -102,6 +144,8 @@ class Inkling2MoE(BaseOP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = torch.mm(x, self.router_weight.t(), out_dtype=torch.float32)
         weights, ids = fused_topk_sigmoid(logits, self.router_bias, self.top_k, renormalize=True, routed_scale=self.route_scale)
+        if _ROUTE_TRACE_OUT and not get_global_ctx().batch.is_prefill:
+            _record_route_trace(self.layer_id, self.num_layers, self.num_experts, ids)
         return self.experts.routed_forward(x, weights, ids)
 
 
@@ -200,7 +244,8 @@ class Inkling2Model(BaseOP):
         self.embed_norm = RMSNorm(H, args.rms_norm_eps)
         self._normed_embedding = _NormedEmbedding(self.embed_tokens, self.embed_norm)
         self.layers = OPList([Inkling2DecoderLayer(config, args, i, prefix=f"{prefix}.layers.{i}") for i in range(args.num_layers)])
-        self.message_queries = torch.empty(args.num_loop_layers, 4, H, dtype=torch.float32)
+        if args.num_loop_layers > 0:
+            self.message_queries = torch.empty(args.num_loop_layers, 4, H, dtype=torch.float32)
         self.final_query = torch.empty(1, H, dtype=torch.float32)
         self.norm = torch.empty(1, H)
         self._state = ConvState(args)
@@ -220,23 +265,30 @@ class Inkling2Model(BaseOP):
         return x, nb
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        global _TRACE_FLUSH_STEPS
         args = self.args
         batch = get_global_ctx().batch
+        if _ROUTE_TRACE_OUT and _TRACE_COUNTS is not None:
+            _TRACE_FLUSH_STEPS += 1
+            if batch.is_prefill or _TRACE_FLUSH_STEPS % 32 == 0:
+                _flush_route_trace()
         x = embed_input_ids(self._normed_embedding, input_ids, batch)
-        # the attention-residual sources: [embedding, prelude out, loop block, loop out]
-        blocks = torch.empty((x.shape[0], 4, x.shape[1]), dtype=x.dtype, device=x.device)
-        x, nb = self._run(range(args.loop_start), x, blocks, 0, 0, None)
-        pre_x, pre_nb = x, nb
-        loop = range(args.loop_start, args.loop_end)
-        x, nb = self._run(loop, x, blocks, nb, 0, None)
-        prev = None
-        for pass_idx in range(1, args.num_passes):
-            # every later pass restarts from the prelude and reads the previous pass's message:
-            # the blocks it closed after its first one, plus its output
-            prev = (blocks[:, pre_nb + 1 : nb].clone(), nb - pre_nb - 1, x)
-            x, nb = self._run(loop, pre_x, blocks, pre_nb, pass_idx, prev)
-        del pre_x, prev
-        x, nb = self._run(range(args.loop_end, args.num_layers), x, blocks, nb, 0, None)
+        blocks = torch.empty((x.shape[0], args.max_attn_res_blocks, x.shape[1]), dtype=x.dtype, device=x.device)
+        if args.num_passes == 1:
+            x, nb = self._run(range(args.num_layers), x, blocks, 0, 0, None)
+        else:
+            x, nb = self._run(range(args.loop_start), x, blocks, 0, 0, None)
+            pre_x, pre_nb = x, nb
+            loop = range(args.loop_start, args.loop_end)
+            x, nb = self._run(loop, x, blocks, nb, 0, None)
+            prev = None
+            for pass_idx in range(1, args.num_passes):
+                # every later pass restarts from the prelude and reads the previous pass's message:
+                # the blocks it closed after its first one, plus its output
+                prev = (blocks[:, pre_nb + 1 : nb].clone(), nb - pre_nb - 1, x)
+                x, nb = self._run(loop, pre_x, blocks, pre_nb, pass_idx, prev)
+            del pre_x, prev
+            x, nb = self._run(range(args.loop_end, args.num_layers), x, blocks, nb, 0, None)
         return attn_res(blocks, nb, x, self.final_query, norm_weight=self.norm, norm_eps=args.rms_norm_eps, out_dtype=x.dtype)[0]
 
 
@@ -281,4 +333,17 @@ class Inkling2LoopForConditionalGeneration(Inkling2LoopForCausalLM):
         return self.visual.forward(item.feature, [item.grid_thw])
 
 
-__all__ = ["Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"]
+class Inkling2ForCausalLM(Inkling2LoopForCausalLM):
+    pass
+
+
+class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
+    pass
+
+
+__all__ = [
+    "Inkling2ForCausalLM",
+    "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForCausalLM",
+    "Inkling2LoopForConditionalGeneration",
+]

@@ -1134,33 +1134,97 @@ def _attn_res_kernel(
     eps,
     norm_eps,
     NB_PAD: tl.constexpr,
+    HAS_BLOCKS: tl.constexpr,
     HAS_PART2: tl.constexpr,
-    NQ: tl.constexpr,
     NORM: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # Tile along H and split (t, q) across CTAs to bound register usage when num_blocks > 4 and H >= 4096.
     t = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_H)
-    mask_h = offs < H
+    q = tl.program_id(1).to(tl.int64)
     offs_s = tl.arange(0, NB_PAD)
     mask_s = offs_s < num_blocks
-    blk = tl.load(blk_ptr + t * stride_bt + offs_s[:, None] * stride_bs + offs[None, :], mask=mask_s[:, None] & mask_h[None, :], other=0.0).to(tl.float32)
-    part = tl.load(part_ptr + t * stride_pt + offs, mask=mask_h, other=0.0).to(tl.float32)
-    if HAS_PART2:
-        part += tl.load(part2_ptr + t * stride_p2t + offs, mask=mask_h, other=0.0).to(tl.float32)
-    blk = blk / tl.sqrt(tl.sum(blk * blk, axis=1) / H + eps)[:, None]
-    part = part / tl.sqrt(tl.sum(part * part, axis=0) / H + eps)
-    for q in tl.static_range(NQ):
-        query = tl.load(q_ptr + q * H + offs, mask=mask_h, other=0.0).to(tl.float32)
-        s_blk = tl.where(mask_s, tl.sum(blk * query[None, :], axis=1) * scale, -float("inf"))
-        s_part = tl.sum(part * query, axis=0) * scale
+    q_row = q_ptr + q * H
+
+    part_ss = 0.0
+    dot_part = 0.0
+    if HAS_BLOCKS:
+        blk_ss = tl.zeros((NB_PAD,), dtype=tl.float32)
+        dot_blk = tl.zeros((NB_PAD,), dtype=tl.float32)
+
+    for h0 in range(0, H, BLOCK_H):
+        offs = h0 + tl.arange(0, BLOCK_H)
+        mask_h = offs < H
+        part = tl.load(part_ptr + t * stride_pt + offs, mask=mask_h, other=0.0).to(tl.float32)
+        if HAS_PART2:
+            part += tl.load(part2_ptr + t * stride_p2t + offs, mask=mask_h, other=0.0).to(tl.float32)
+        query = tl.load(q_row + offs, mask=mask_h, other=0.0).to(tl.float32)
+        part_ss += tl.sum(part * part, axis=0)
+        dot_part += tl.sum(part * query, axis=0)
+        if HAS_BLOCKS:
+            blk = tl.load(
+                blk_ptr + t * stride_bt + offs_s[:, None] * stride_bs + offs[None, :],
+                mask=mask_s[:, None] & mask_h[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            blk_ss += tl.sum(blk * blk, axis=1)
+            dot_blk += tl.sum(blk * query[None, :], axis=1)
+
+    inv_part_rms = 1.0 / tl.sqrt(part_ss / H + eps)
+    if HAS_BLOCKS:
+        inv_blk_rms = 1.0 / tl.sqrt(blk_ss / H + eps)
+        s_blk = tl.where(mask_s, dot_blk * inv_blk_rms * scale, -float("inf"))
+        s_part = dot_part * inv_part_rms * scale
         mx = tl.maximum(tl.max(s_blk, axis=0), s_part)
-        e_blk = tl.exp(s_blk - mx)
+        e_blk = tl.where(mask_s, tl.exp(s_blk - mx), 0.0)
         e_part = tl.exp(s_part - mx)
-        y = (tl.sum(e_blk[:, None] * blk, axis=0) + e_part * part) / (tl.sum(e_blk, axis=0) + e_part)
+        denom = tl.sum(e_blk, axis=0) + e_part
+        w_blk = (e_blk / denom) * inv_blk_rms
+        w_part = (e_part / denom) * inv_part_rms
+    else:
+        w_part = inv_part_rms
+
+    if NORM:
+        y_ss = 0.0
+    out_row = out_ptr + q * stride_oq + t * stride_ot
+    for h0 in range(0, H, BLOCK_H):
+        offs = h0 + tl.arange(0, BLOCK_H)
+        mask_h = offs < H
+        part = tl.load(part_ptr + t * stride_pt + offs, mask=mask_h, other=0.0).to(tl.float32)
+        if HAS_PART2:
+            part += tl.load(part2_ptr + t * stride_p2t + offs, mask=mask_h, other=0.0).to(tl.float32)
+        y = w_part * part
+        if HAS_BLOCKS:
+            blk = tl.load(
+                blk_ptr + t * stride_bt + offs_s[:, None] * stride_bs + offs[None, :],
+                mask=mask_s[:, None] & mask_h[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            y += tl.sum(w_blk[:, None] * blk, axis=0)
         if NORM:
-            y = y / tl.sqrt(tl.sum(y * y, axis=0) / H + norm_eps) * tl.load(w_ptr + q * H + offs, mask=mask_h, other=0.0).to(tl.float32)
-        tl.store(out_ptr + q * stride_oq + t * stride_ot + offs, y.to(out_ptr.dtype.element_ty), mask=mask_h)
+            y_ss += tl.sum(y * y, axis=0)
+        else:
+            tl.store(out_row + offs, y.to(out_ptr.dtype.element_ty), mask=mask_h)
+
+    if NORM:
+        inv_y_rms = 1.0 / tl.sqrt(y_ss / H + norm_eps)
+        w_row = w_ptr + q * H
+        for h0 in range(0, H, BLOCK_H):
+            offs = h0 + tl.arange(0, BLOCK_H)
+            mask_h = offs < H
+            part = tl.load(part_ptr + t * stride_pt + offs, mask=mask_h, other=0.0).to(tl.float32)
+            if HAS_PART2:
+                part += tl.load(part2_ptr + t * stride_p2t + offs, mask=mask_h, other=0.0).to(tl.float32)
+            y = w_part * part
+            if HAS_BLOCKS:
+                blk = tl.load(
+                    blk_ptr + t * stride_bt + offs_s[:, None] * stride_bs + offs[None, :],
+                    mask=mask_s[:, None] & mask_h[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                y += tl.sum(w_blk[:, None] * blk, axis=0)
+            nw = tl.load(w_row + offs, mask=mask_h, other=0.0).to(tl.float32)
+            tl.store(out_row + offs, (y * inv_y_rms * nw).to(out_ptr.dtype.element_ty), mask=mask_h)
 
 
 def attn_res(
@@ -1184,20 +1248,23 @@ def attn_res(
     """
     T, H = partial.shape
     NQ = queries.shape[0]
-    assert 1 <= NQ <= 4 and 0 <= num_blocks <= 4 and partial.stride(-1) == 1
+    assert 1 <= NQ <= 4 and 0 <= num_blocks <= 16 and partial.stride(-1) == 1
     out = torch.empty((NQ, T, H), dtype=out_dtype, device=partial.device)
     if T == 0:
         return out
-    blk = blocks if blocks is not None and num_blocks > 0 else partial.view(T, 1, H)
+    has_blocks = num_blocks > 0
+    blk = blocks if blocks is not None and has_blocks else partial.view(T, 1, H)
     assert blk.stride(-1) == 1
-    _attn_res_kernel[(T,)](
+    nb_pad = max(4, triton.next_power_of_2(num_blocks)) if has_blocks else 1
+    block_h = 512 if H > 512 else triton.next_power_of_2(H)
+    _attn_res_kernel[(T, NQ)](
         blk, partial, partial2 if partial2 is not None else partial, queries,
         norm_weight if norm_weight is not None else queries, out,
         H, num_blocks, blk.stride(0), blk.stride(1), partial.stride(0),
         partial2.stride(0) if partial2 is not None else 0, out.stride(0), out.stride(1),
         H**-0.5, eps, norm_eps,
-        NB_PAD=4, HAS_PART2=partial2 is not None, NQ=NQ, NORM=norm_weight is not None,
-        BLOCK_H=triton.next_power_of_2(H), num_warps=16,
+        NB_PAD=nb_pad, HAS_BLOCKS=has_blocks, HAS_PART2=partial2 is not None,
+        NORM=norm_weight is not None, BLOCK_H=block_h, num_warps=4,
     )
     return out
 

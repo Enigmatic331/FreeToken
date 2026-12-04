@@ -557,6 +557,20 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
         spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
     ),
+    "Inkling2ForConditionalGeneration": ModelSpec(
+        "freetoken.models.inkling2",
+        "Inkling2ForConditionalGeneration",
+        checkpoint_roots=(("model", "model.llm"),),
+        mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
+        encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+        spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
+    ),
+    "Inkling2ForCausalLM": ModelSpec(
+        "freetoken.models.inkling2",
+        "Inkling2ForCausalLM",
+        checkpoint_roots=(("model", "model.llm"),),
+        spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
+    ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
     "Glm5NextGGUFForCausalLM": ModelSpec(

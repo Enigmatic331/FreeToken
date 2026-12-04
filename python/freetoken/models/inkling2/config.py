@@ -70,6 +70,10 @@ class Inkling2Args:
         return self.loop_end - self.loop_start
 
     @property
+    def max_attn_res_blocks(self) -> int:
+        return self.num_layers // self.block_size
+
+    @property
     def num_visits(self) -> int:
         return self.num_layers + (self.num_passes - 1) * self.num_loop_layers
 
@@ -141,6 +145,7 @@ def parse_vision_config(hf_config: Any) -> VisionConfig | None:
         raise NotImplementedError("inkling2 vision projector with biases is not implemented")
     if _get(vc, "temporal_patch_size", 2) != 2:
         raise NotImplementedError("inkling2 vision tower: only temporal_patch_size 2 (single images) is implemented")
+    text_hidden = _get(_text_config(hf_config), "hidden_size", 2304)
     return VisionConfig(
         hidden_size=hidden,
         intermediate_size=int(_get(vc, "intermediate_size", None) or hidden * _get(vc, "mlp_ratio", 4.0)),
@@ -152,14 +157,21 @@ def parse_vision_config(hf_config: Any) -> VisionConfig | None:
         layer_norm_eps=_get(vc, "layer_norm_eps", 1e-5),
         rope_theta=float(rope.get("rope_theta", 10000.0)),
         projection_hidden_dim=_get(vc, "projection_hidden_dim", 4096),
-        text_hidden_size=_get(vc, "text_hidden_size", 2304),
+        text_hidden_size=_get(vc, "text_hidden_size", text_hidden),
     )
 
 
 def parse_args(text: Any) -> Inkling2Args:
-    loop = _get(text, "loop_config", None) or {}
+    raw_loop = _get(text, "loop_config", None)
+    loop = raw_loop or {}
     if _get(loop, "is_varloop", False):
         raise NotImplementedError("the variable-loop research checkpoint is not served yet")
+    has_loop = (
+        bool(raw_loop)
+        or _get(text, "loop_num_passes", None) is not None
+        or _get(text, "loop_layer_index_start", None) is not None
+    )
+    default_start, default_end, default_passes, default_gate = (6, 18, 3, 64) if has_loop else (0, 0, 1, 0)
     num_layers = text.num_hidden_layers
     local = _get(text, "local_layer_ids", None)
     if local is None:
@@ -171,10 +183,10 @@ def parse_args(text: Any) -> Inkling2Args:
         hidden_size=text.hidden_size,
         num_layers=num_layers,
         block_size=_get(text, "n_layers_per_attn_res_block", 6),
-        loop_start=_get(loop, "core_start", _get(text, "loop_layer_index_start", 6)),
-        loop_end=_get(loop, "core_end", _get(text, "loop_layer_index_end", 18)),
-        num_passes=_get(loop, "num_passes", _get(text, "loop_num_passes", 3)),
-        gate_rank=_get(loop, "gate_rank", _get(text, "loop_gate_rank", 64)),
+        loop_start=_get(loop, "core_start", _get(text, "loop_layer_index_start", default_start)),
+        loop_end=_get(loop, "core_end", _get(text, "loop_layer_index_end", default_end)),
+        num_passes=_get(loop, "num_passes", _get(text, "loop_num_passes", default_passes)),
+        gate_rank=_get(loop, "gate_rank", _get(text, "loop_gate_rank", default_gate)),
         swa_layers=frozenset(local),
         num_heads=text.num_attention_heads,
         num_kv_heads=text.num_key_value_heads,
@@ -207,8 +219,13 @@ def parse_args(text: Any) -> Inkling2Args:
         raise NotImplementedError("inkling2 attention biases are not implemented")
     if not _get(text, "use_gate_bias", True):
         raise NotImplementedError("inkling2 router without a selection bias is not implemented")
-    if args.loop_start % args.block_size or args.loop_end % args.block_size or args.loop_start <= 0:
-        raise ValueError(f"loop [{args.loop_start}, {args.loop_end}) must start after layer 0 on attention-residual block boundaries")
+    if args.num_layers % args.block_size != 0:
+        raise ValueError(f"num_layers ({args.num_layers}) must be a multiple of block_size ({args.block_size})")
+    if args.num_passes > 1:
+        if args.loop_start % args.block_size or args.loop_end % args.block_size or args.loop_start <= 0 or args.loop_end <= args.loop_start:
+            raise ValueError(f"loop [{args.loop_start}, {args.loop_end}) must start after layer 0 on attention-residual block boundaries")
+    elif args.loop_start != 0 or args.loop_end != 0:
+        raise ValueError(f"unrolled inkling2 requires loop_start == loop_end == 0, got [{args.loop_start}, {args.loop_end})")
     if (args.swa_num_heads, args.swa_num_kv_heads, args.swa_head_dim) != (args.num_heads, args.num_kv_heads, args.head_dim):
         raise NotImplementedError("inkling2 sliding and full layers with different head geometry are not implemented")
     if args.d_rel != 16:

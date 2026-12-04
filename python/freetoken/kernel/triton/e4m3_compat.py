@@ -25,6 +25,7 @@ codes 0x7F/0xFF decode to +-480 (checkpoints never store NaN weights), and
 
 from __future__ import annotations
 
+import functools
 import os
 
 import torch
@@ -43,44 +44,50 @@ if FORCE_EMU and "TRITON_CACHE_DIR" not in os.environ:
     os.environ["TRITON_CACHE_DIR"] = os.path.join(
         os.path.expanduser("~/.triton"), "cache-e4m3emu")
 
-_native: bool | None = None
+
+@functools.lru_cache(maxsize=None)
+def _device_e4m3_native(device_idx: int) -> bool:
+    return torch.cuda.get_device_capability(device_idx) >= (8, 9)
 
 
-def e4m3_native() -> bool:
+def e4m3_native(device: int | torch.device | None = None) -> bool:
     """Host-side twin of :func:`e4m3_native_cx`: True when kernels take fp8e4nv
     tensors directly. False: pass ``.view(torch.uint8)`` and bf16 act buffers."""
-    global _native
     if _env_force() != FORCE_EMU:
         raise RuntimeError(
             "FREETOKEN_FORCE_E4M3_EMU changed after import: the flag is read once at "
             "import and is not part of triton's compile cache key -- set it before "
             "the process starts (with its own TRITON_CACHE_DIR)"
         )
-    if _native is None:
-        if FORCE_EMU:
-            _native = False
-        elif torch.version.hip is not None:
-            # ROCm reports gfx1101 as capability (11, 0), which is not a CUDA
-            # compute capability and must not select the native fp8e4nv path.
-            _native = False
-        else:
-            from freetoken.gpu_select import assigned_visible_gpu
+    if FORCE_EMU:
+        return False
+    if torch.version.hip is not None:
+        # ROCm reports gfx1101 as capability (11, 0), which is not a CUDA
+        # compute capability and must not select the native fp8e4nv path.
+        return False
+    if device is None:
+        from freetoken.gpu_select import assigned_visible_gpu
 
-            # one process runs on one GPU, so its convention is that GPU's; None (-> the current device) only before the process binds
-            _native = torch.cuda.get_device_capability(assigned_visible_gpu()) >= (8, 9)
-    return _native
+        assigned = assigned_visible_gpu()
+        idx = assigned if assigned is not None else torch.cuda.current_device()
+    elif isinstance(device, torch.device):
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        idx = int(device)
+    return _device_e4m3_native(idx)
 
 
 def e4m3_kernel_view(t: torch.Tensor) -> torch.Tensor:
     """An e4m3 tensor as the branched kernels expect it: unchanged when native,
     the uint8 view otherwise (the fp8 pointer type is illegal pre-sm_89)."""
-    return t if e4m3_native() else t.view(torch.uint8)
+    dev = t.device if t.is_cuda else None
+    return t if e4m3_native(dev) else t.view(torch.uint8)
 
 
-def e4m3_act_dtype() -> torch.dtype:
+def e4m3_act_dtype(device: int | torch.device | None = None) -> torch.dtype:
     """Buffer dtype for quantized activations: fp8 when native, else bf16 (every
     e4m3 grid value is exactly representable)."""
-    return torch.float8_e4m3fn if e4m3_native() else torch.bfloat16
+    return torch.float8_e4m3fn if e4m3_native(device) else torch.bfloat16
 
 
 @constexpr_function
