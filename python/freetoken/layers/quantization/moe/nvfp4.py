@@ -78,7 +78,9 @@ class TritonNvfp4MoEKernel(MoEKernel):
         # resident full-layer banks only (row == expert id); the offload and hybrid slot views stay on the GEMV
         full_layer = view.n is not None and view.slots is None
         if is_prefill or (full_layer and nvfp4_moe.decode_takes_gemm(x.shape[0])):
-            return fused_experts_nvfp4(x, *banks, topk_weights, topk_ids, view.n, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
+            # fused_experts_nvfp4 overwrites its input buffer in place; decode callers expect x to remain intact
+            x_buf = x if is_prefill else x.clone()
+            return fused_experts_nvfp4(x_buf, *banks, topk_weights, topk_ids, view.n, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
         return fused_experts_decode_nvfp4_marlin(x, *banks, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
 
 
