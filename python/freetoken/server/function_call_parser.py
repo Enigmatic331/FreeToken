@@ -82,6 +82,7 @@ TOOLS_TAG_LIST = [
     "<｜DSML｜ invoke",
     "<atem:function_calls>",
     "<|content_invoke_tool_json|>",
+    "<ctrl3>",
 ]
 
 
@@ -3700,6 +3701,17 @@ class Inkling2Detector(BaseFormatDetector):
             logger.warning(f"inkling2: tool call body is not JSON: {body[:200]!r}")
 
 
+class ErgoDetector(Inkling2Detector):
+    """Ergo tool calls: ``<ctrl3>{"name":"fn","arguments":{...}}<ctrl4>``."""
+
+    toolcall_opener = "<ctrl3>"
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<ctrl3>"
+        self.eot_token = "<ctrl4>"
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -3717,6 +3729,7 @@ class FunctionCallParser:
         "gpt_oss": GptOssDetector,
         "glm47": Glm47Detector,
         "inkling2": Inkling2Detector,
+        "ergo": ErgoDetector,
         "llama3": Llama32Detector,
         "minimax": MiniMaxDetector,
         "minimax_m3": MiniMaxM3Detector,

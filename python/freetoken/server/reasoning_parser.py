@@ -256,6 +256,22 @@ class BaseReasoningParser:
         return ReasoningParseResult(normal_text=buf)
 
 
+class ErgoReasoningParser(BaseReasoningParser):
+    """Reasoning parser for Ergo's ``<ctrl1>`` .. ``<ctrl2>`` thinking protocol
+    (with ``<ctrl3>`` tool call opener)."""
+
+    def __init__(
+        self, force_reasoning: bool = True, stream_reasoning: bool = True
+    ) -> None:
+        super().__init__(
+            think_start_token="<ctrl1>",
+            think_end_token="<ctrl2>",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="<ctrl3>",
+        )
+
+
 class DeepSeekV32ReasoningParser(BaseReasoningParser):
     """Reasoning parser for DeepSeek-V4 and DeepSeek-V3.2 (same ``<think>`` +
     ``｜DSML｜`` protocol). ``force_reasoning`` defaults to True because these
@@ -1124,6 +1140,7 @@ class ReasoningParser:
         "muse_glimmer": MuseGlimmerReasoningParser,
         "gemma4": GemmaThoughtReasoningParser,
         "inkling2": Inkling2ReasoningParser,
+        "ergo": ErgoReasoningParser,
     }
 
     def __init__(

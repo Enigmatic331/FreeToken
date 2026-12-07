@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -55,6 +56,10 @@ class ServerArgs(SchedulerConfig):
     # "model": fill unspecified request sampling params from generation_config.json
     # (temperature/top_k/top_p), like sglang. "none": use framework defaults only.
     sampling_defaults: str = "model"
+    # Optional server-level sampling overrides. These apply only when a request omits
+    # the corresponding field, so callers can still choose a different policy per request.
+    default_temperature: float | None = None
+    default_top_p: float | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -196,6 +201,24 @@ def parse_args(
             raise argparse.ArgumentTypeError("must be >= 1")
         return n
 
+    def _nonnegative_float(value: str) -> float:
+        try:
+            number = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be a finite non-negative number") from exc
+        if not math.isfinite(number) or number < 0:
+            raise argparse.ArgumentTypeError("must be a finite number >= 0")
+        return number
+
+    def _positive_unit_fraction(value: str) -> float:
+        try:
+            ratio = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be a finite number in (0, 1]") from exc
+        if not math.isfinite(ratio) or not (0 < ratio <= 1):
+            raise argparse.ArgumentTypeError("must be a finite number in (0, 1]")
+        return ratio
+
     def _lazy_gpu_arg(value: str) -> tuple[str, ...]:
         from freetoken.gpu_select import gpu_arg
 
@@ -235,6 +258,8 @@ def parse_args(
             return "muse_glimmer"
         if "inkling2" in marker:
             return "inkling2"
+        if "ergo" in marker:
+            return "ergo"
         if "gemma4" in marker:
             return "gemma4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
@@ -302,6 +327,8 @@ def parse_args(
             return "muse_glimmer"
         if "inkling2" in marker:
             return "inkling2"
+        if "ergo" in marker:
+            return "ergo"
         if "gemma4" in marker:
             return "gemma4"
         return None
@@ -672,6 +699,26 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--default-temperature",
+        type=_nonnegative_float,
+        default=ServerArgs.default_temperature,
+        help=(
+            "Temperature used when a request omits temperature. Overrides the selected "
+            "--sampling-defaults source; an explicit request value still wins."
+        ),
+    )
+
+    parser.add_argument(
+        "--default-top-p",
+        type=_positive_unit_fraction,
+        default=ServerArgs.default_top_p,
+        help=(
+            "Top-p used when a request omits top_p. Overrides the selected "
+            "--sampling-defaults source; an explicit request value still wins."
+        ),
+    )
+
+    parser.add_argument(
         "--served-model-name",
         type=str,
         default=ServerArgs.served_model_name,
@@ -698,6 +745,7 @@ def parse_args(
             "minimax_m3",
             "muse_glimmer",
             "inkling2",
+            "ergo",
             "gpt_oss",
             "gpt-oss",
         ],
@@ -710,7 +758,7 @@ def parse_args(
         default="auto",
         choices=[
             "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
-            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
+            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2", "ergo",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "

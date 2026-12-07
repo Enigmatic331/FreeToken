@@ -9,7 +9,7 @@ import sys
 
 from setuptools import Extension, setup
 from setuptools.command.build_clib import build_clib
-from torch.utils.cpp_extension import BuildExtension, CUDA_HOME, CppExtension, ROCM_HOME
+from torch.utils.cpp_extension import BuildExtension, CUDA_HOME, CUDAExtension, CppExtension, ROCM_HOME
 
 
 ROOT = Path(__file__).parent
@@ -296,6 +296,49 @@ setup(
                 extra_link_args=runtime_link_args if IS_ROCM else [],
             )
         ] if sys.platform == "linux" else []),
+        *([
+            CUDAExtension(
+                name="freetoken.kernel._exl3",
+                sources=[
+                    "python/freetoken/kernel/csrc/exl3/bindings.cpp",
+                    "python/freetoken/kernel/csrc/exl3/ergo_dispatch.cpp",
+                    "python/freetoken/kernel/csrc/exl3/quant/exl3_devctx.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/hadamard.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/reconstruct.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/ergo_norm.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/exl3_moe.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k0_n256_cb1.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k2_cb1.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k3_cb1.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k0_n128_cb1_m32.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_inst_k0_n128_cb1_m64.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/exl3_moe_coop.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_coop_inst_k2.cu",
+                    "python/freetoken/kernel/csrc/exl3/quant/comp_units/exl3_moe_coop_inst_k3.cu",
+                ],
+                include_dirs=[str(ROOT / "python/freetoken/kernel/csrc/exl3")],
+                extra_compile_args={
+                    "cxx": extra_compile + ["-pthread"],
+                    "nvcc": [
+                        "-O3",
+                        "-std=c++20",
+                        "--use_fast_math",
+                        "-gencode=arch=compute_80,code=sm_80",
+                        "-gencode=arch=compute_89,code=sm_89",
+                        "-gencode=arch=compute_80,code=compute_80",
+                    ],
+                },
+            )
+        ] if (not IS_ROCM and sys.platform == "linux") else []),
+        *([
+            CppExtension(
+                name="freetoken.kernel._exl3_cpu",
+                sources=["python/freetoken/kernel/csrc/exl3_cpu/exl3_cpu_moe.cpp"],
+                extra_compile_args=["-O3", "-std=c++20", "-mavx2", "-mfma", "-mf16c", "-fopenmp"],
+                extra_link_args=["-fopenmp", "-lgomp"],
+            )
+        ] if (GGML_CPU and sys.platform == "linux") else []),
         *ggml_cpu_modules,
     ],
     cmdclass={"build_clib": BuildClib, "build_ext": BuildExt.with_options(use_ninja=True)},

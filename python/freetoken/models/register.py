@@ -570,6 +570,11 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
         spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
     ),
+    "ErgoForCausalLM": ModelSpec(
+        "freetoken.models.ergo",
+        "ErgoForCausalLM",
+        spec_drafts=(("ergo_dspark", "freetoken.models.ergo.dspark:ErgoDSparkDraft"),),
+    ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
     "Glm5NextGGUFForCausalLM": ModelSpec(

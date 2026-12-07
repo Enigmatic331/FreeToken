@@ -472,6 +472,10 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
             or bool(ctk.get("enable_thinking"))
             or bool(ctk.get("thinking"))
         )
+    elif parser_name == "ergo":
+        # Ergo's template opens <ctrl0><ctrl1> when enable_thinking is not explicitly False,
+        # and <ctrl0><ctrl1><ctrl2> when enable_thinking is False.
+        force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False
     elif parser_name in ("flint", "ricursive"):
         # These families open their own optional think block, including when tools are present.
         force_reasoning = False

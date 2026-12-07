@@ -1,8 +1,9 @@
 """One QuantConfig per checkpoint dialect; importing the package registers them all."""
 
 from .base import NoQuantConfig, QuantConfig, quantization_config_of
-from . import compressed_tensors, fp8, gguf, inkling2, modelopt, mxfp4
+from . import compressed_tensors, exl3, fp8, gguf, inkling2, modelopt, mxfp4
 from .compressed_tensors import CompressedTensorsConfig
+from .exl3 import EXL3QuantConfig
 from .fp8 import Fp8BlockConfig
 from .inkling2 import Inkling2QuantConfig
 from .modelopt import ModelOptConfig
@@ -43,5 +44,5 @@ def get_quant_config() -> QuantConfig | None:
 __all__ = [
     "QuantConfig", "quantization_config_of", "quant_method_for", "without_online", "set_quant_config", "get_quant_config",
     "NoQuantConfig", "ModelOptConfig", "CompressedTensorsConfig", "Fp8BlockConfig", "Mxfp4Config", "GGUFConfig",
-    "Inkling2QuantConfig", "compressed_tensors", "fp8", "gguf", "inkling2", "modelopt", "mxfp4",
+    "Inkling2QuantConfig", "EXL3QuantConfig", "compressed_tensors", "exl3", "fp8", "gguf", "inkling2", "modelopt", "mxfp4",
 ]

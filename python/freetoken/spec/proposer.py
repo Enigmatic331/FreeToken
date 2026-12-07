@@ -95,6 +95,12 @@ class Proposer:
         """Free draft graphs and drop the context before a rebuild swaps the pools; draft KV on the target's slots goes too unless keep_kv says the target KV pool stays."""
         self.ctx = None
 
+    def choose_step_k(self, reqs: List[Req], max_k: int) -> int:
+        return max_k
+
+    def may_trim_step_k(self, reqs: List[Req]) -> bool:
+        return False
+
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
         """k drafts per request after its pending token; ``rows`` holds the requests' table_idx and ``pending`` their pending tokens, on the device."""
         raise NotImplementedError

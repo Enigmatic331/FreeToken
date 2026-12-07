@@ -24,9 +24,9 @@ def proposer_class(config) -> type[Proposer]:
     from freetoken.spec import DRAFT_PROPOSERS, PROPOSERS
 
     algorithm = config.speculative_algorithm
-    if algorithm == "mtp":
-        # a family's draft method picks the proposer behind the mtp CLI name; one with no draft of the
-        # right method falls through to MTPProposer, whose adjust_config refuses draft-less families
+    if algorithm in ("mtp", "dspark"):
+        # a family's draft method picks the proposer behind the mtp / dspark CLI name; one with no draft of the
+        # right method falls through to the default proposer
         drafts = dict(config.model_spec.spec_drafts)
         for method, ref in DRAFT_PROPOSERS.items():
             if method in drafts:
@@ -100,17 +100,29 @@ class SpecRunner:
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         self.proposer.on_prefill(batch, next_tokens_gpu)
 
-    def propose_into(self, reqs: List[Req], token_pool: torch.Tensor) -> None:
-        """Draft k tokens per request into token_pool after its pending token at cached_len."""
+    def choose_step_k(self, reqs: List[Req]) -> int:
+        return self.proposer.choose_step_k(reqs, self.k)
+
+    def may_trim_step_k(self, reqs: List[Req]) -> bool:
+        return self.proposer.may_trim_step_k(reqs)
+
+    def propose_into(self, reqs: List[Req], token_pool: torch.Tensor, step_k: int | None = None) -> int:
+        """Draft up to k tokens per request into token_pool after its pending token at cached_len."""
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
-        self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
-        cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
+        pending = token_pool[rows, cols]
+        if step_k is not None and (step_k != self.k or self.proposer.may_trim_step_k(reqs)):
+            self._proposal = self.proposer.propose(reqs, rows, pending, step_k=step_k)
+        else:
+            self._proposal = self.proposer.propose(reqs, rows, pending)
+        k_actual = int(self._proposal.draft_token_ids.shape[1])
+        cols = cols.unsqueeze(1) + 1 + torch.arange(k_actual, device=self.device)
         token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
+        return k_actual
 
     def verify_step(self, batch: Batch, sample_args: BatchSamplingArgs) -> SpecForwardOutput:
         engine = self.engine
-        bs, width = batch.size, self.k + 1
+        bs, width = batch.size, batch.rows_per_req
         # each request's rows read its pending token then its drafts
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         batch.features = self.feature_sink(batch)
@@ -122,7 +134,7 @@ class SpecRunner:
             )
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
-        host = self._host[:bs]
+        host = self._host[:bs, : width + 1]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)

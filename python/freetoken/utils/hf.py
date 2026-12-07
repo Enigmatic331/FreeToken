@@ -35,8 +35,35 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder(model_path))
-    # Some Mistral models store chat_template in a separate JSON file
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder(model_path))
+    except ValueError as exc:
+        # Newer model families (e.g. ErgoTokenizer on transformers 5.18.0) may ship
+        # tokenizer.json + tokenizer_config.json without a registered AutoTokenizer class.
+        if "does not exist or is not currently imported" not in str(exc) and "Unrecognized" not in str(exc):
+            raise
+        from transformers import PreTrainedTokenizerFast
+
+        tok_file = optional_hf_file(model_path, "tokenizer.json")
+        if tok_file is None:
+            raise
+        cfg_file = optional_hf_file(model_path, "tokenizer_config.json")
+        tok_cfg = json.loads(open(cfg_file, encoding="utf-8").read()) if cfg_file else {}
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_file=tok_file,
+            bos_token=tok_cfg.get("bos_token"),
+            eos_token=tok_cfg.get("eos_token"),
+            unk_token=tok_cfg.get("unk_token"),
+            pad_token=tok_cfg.get("pad_token"),
+            model_max_length=tok_cfg.get("model_max_length", 1048576),
+            clean_up_tokenization_spaces=tok_cfg.get("clean_up_tokenization_spaces", False),
+        )
+    # Some models store chat_template in a separate .jinja or .json file
+    if not getattr(tokenizer, "chat_template", None):
+        jinja_path = optional_hf_file(model_path, "chat_template.jinja")
+        if jinja_path is not None:
+            with open(jinja_path, "r", encoding="utf-8") as f:
+                tokenizer.chat_template = f.read()
     if not getattr(tokenizer, "chat_template", None):
         try:
             path = hf_hub_download(repo_id=model_path, filename="chat_template.json")

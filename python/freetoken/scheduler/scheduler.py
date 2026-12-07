@@ -432,7 +432,7 @@ class Scheduler(SchedulerIOMixin):
 
     def _drain_verify(self, batch: Batch, output, reply: List[DetokenizeMsg], new_finished_reqs: Set[Req]) -> int:
         """Commit each request's accepted tokens, return the slots its rejected rows took, then the target state; returns the tokens committed."""
-        k = self.config.decode_rows_per_req - 1
+        k = batch.rows_per_req - 1
         counts, finished = [], []
         now = time.perf_counter()
         for i, req in enumerate(batch.reqs):
@@ -905,8 +905,14 @@ class Scheduler(SchedulerIOMixin):
             logger.warning(f"could not log cache geometry: {e!r}")
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
+        proposed_early = False
+        step_k: int | None = None
         if self.spec is not None and batch.is_decode:
-            batch.phase, batch.rows_per_req = "verify", self.config.decode_rows_per_req
+            step_k = self.spec.choose_step_k(batch.reqs)
+            if self.spec.may_trim_step_k(batch.reqs):
+                step_k = self.spec.propose_into(batch.reqs, self.token_pool, step_k=step_k)
+                proposed_early = True
+            batch.phase, batch.rows_per_req = "verify", step_k + 1
         self.engine.graph_runner.pad_batch(batch)
         if not batch.is_prefill:
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
@@ -929,9 +935,9 @@ class Scheduler(SchedulerIOMixin):
         # Polymorphic page allocation: DSV4 allocates window pages + cmp/idx blocks into its
         # slot maps; the generic manager allocates KV pages into the page table.
         self.cache_manager.allocate_paged(batch.reqs)
-        if batch.phase == "verify":
+        if batch.phase == "verify" and not proposed_early:
             # the drafts run on the GPU while the host builds this batch's metadata below
-            self.spec.propose_into(batch.reqs, self.token_pool)
+            self.spec.propose_into(batch.reqs, self.token_pool, step_k=step_k)
         if batch.is_prefill:
             self._gather_multimodal(batch)
         batch.positions = _make_positions(batch, self.device)

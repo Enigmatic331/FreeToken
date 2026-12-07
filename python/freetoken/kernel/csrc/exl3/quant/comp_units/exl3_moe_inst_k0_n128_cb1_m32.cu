@@ -1,0 +1,3 @@
+#include "exl3_moe_inst_common.cuh"
+
+fp_exl3_moe_kernel exl3_moe_kernel_k0_n128_cb1_m32() { return exl3_moe_kernel<0, 128, 1, 32>; }

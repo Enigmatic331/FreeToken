@@ -397,6 +397,7 @@ class ModelConfig:
     # layers. Opaque to model-agnostic engine code; None for every other model.
     gemma4_e_args: Any | None = None
     inkling2_args: Any | None = None
+    ergo_args: Any | None = None
     # KV layers the attention groups index, when looped decoder layers attend once per visit
     # with their own KV (Inkling 2 Mini: 48 over 24 decoder layers); 0 means num_layers.
     num_kv_layers: int = 0

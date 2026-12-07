@@ -691,6 +691,8 @@ class Engine:
             self.linear_state_pool.attach_verify_scratch(config.max_running_req, config.decode_rows_per_req)
         if self.spec is not None:
             self.spec.attach(self)
+        if hasattr(self.model, "finalize_dualcmp_after_kv"):
+            self.model.finalize_dualcmp_after_kv(config, self)
 
         post_free_memory = self._sync_get_memory()[0]
         logger.info_rank0(f"Free memory after initialization: {mem_GB(post_free_memory)}")
@@ -740,6 +742,8 @@ class Engine:
             raise ValueError(f"{config.model_path} keeps its routed experts as dense weights (an older `ft checkpoint --moe-backend fused`); reconvert it with `ft checkpoint`")
         host_keys = _host_embedding_keys(self.model, config)
         staged_keys = _online_quant_keys(self.model, config)
+        if hasattr(self.model, "cpu_staged_weight_keys"):
+            staged_keys = staged_keys | frozenset(self.model.cpu_staged_weight_keys(config))
         if config.online_quant:
             logger.info_rank0(f"--online-quant {config.online_quant}: converting {len(staged_keys)} weights at load")
         with _weight_load_context():
@@ -1414,6 +1418,8 @@ class Engine:
         free_min = self._sync_get_memory()[0]
         if self.spec is not None:
             self.spec.attach(self)
+        if hasattr(self.model, "finalize_dualcmp_after_kv"):
+            self.model.finalize_dualcmp_after_kv(config, self)
         # reuse the startup-resolved bs set (see above)
         self.graph_runner = self._make_graph_runner(prior_graph_bs, free_min, aligned_max_seq_len)
 
@@ -1422,20 +1428,23 @@ class Engine:
         config = self.config
         rows = config.decode_rows_per_req
         verify = {}
+        spec_bs = None
         if rows > 1:
             # every decode step is a verify; the verify scratch has max_running_req rows
-            cuda_graph_bs = [
+            spec_bs = [
                 bs for bs in _determine_cuda_graph_bs(cuda_graph_bs, config.cuda_graph_max_bs, free_memory)
                 if bs <= config.max_running_req
             ]
+            cuda_graph_bs = spec_bs
             verify = dict(rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
+        dualcmp = getattr(self.model, "dualcmp_active", False)
         runner = GraphRunner(
             stream=self.stream,
             device=self.device,
             forward=self.model.forward,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=cuda_graph_bs,
-            cuda_graph_max_bs=config.cuda_graph_max_bs,
+            cuda_graph_bs=[] if dualcmp else cuda_graph_bs,
+            cuda_graph_max_bs=0 if dualcmp else config.cuda_graph_max_bs,
             free_memory=free_memory,
             max_seq_len=max_seq_len,
             dummy_req=self.dummy_req,
@@ -1446,7 +1455,11 @@ class Engine:
             **verify,
         )
         if self.spec is not None:
-            self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
+            draft_bs = spec_bs if (dualcmp and spec_bs is not None) else runner.graph_bs_list
+            self.spec.capture_graphs(draft_bs, runner.graph_pool)
+        if dualcmp and getattr(self.model, "_dualcmp_coord", None) is not None:
+            graph_bs = spec_bs if spec_bs is not None else runner.graph_bs_list
+            self.model._dualcmp_coord.capture_decode_graphs([bs * rows for bs in graph_bs], self.stream)
         return runner
 
     def _prepare_verify_batch(self, batch: Batch) -> None:
@@ -1596,7 +1609,7 @@ def _is_unified_memory_gpu(index: "int | None" = None) -> bool:
         return False
 
 
-_RESIDENT_EXPERT_QUANTS = ("none", "fp8_block", "mxfp8", "nvfp4", "gguf")
+_RESIDENT_EXPERT_QUANTS = ("none", "fp8_block", "mxfp8", "nvfp4", "gguf", "exl3")
 
 
 def _fused_resident_ok(model_config) -> bool:
@@ -2158,6 +2171,17 @@ def _adjust_config(config: EngineConfig):
             f"activation {getattr(model_config, 'hidden_act', None)!r}; drop the flag "
             "and let every layer decode on the GPU offload path instead."
         )
+
+    if is_moe and expert_quant == "exl3":
+        if config.moe_strategy != "fused":
+            override("moe_strategy", "fused")
+            logger.info_rank0("Auto-selected MoE strategy: fused (ergo self-managed EXL3 host/Dual-CMP)")
+        if (
+            os.environ.get("FREETOKEN_ERGO_DUALCMP_GPUS", "").strip()
+            and config.num_page_override is None
+            and config.num_token_override is None
+        ):
+            override("num_token_override", int(os.environ.get("FREETOKEN_ERGO_KV_TOKENS", "131072")))
 
     if is_moe and config.moe_strategy == "auto":
         # A MoE model always defaults to the offload family: experts stream from pinned host
