@@ -592,24 +592,33 @@ void ErgoDecodeDispatcher::resolve_step(int moe_idx, const std::vector<int>& uni
     }
 
     if (cpu_overflow_min_ > 0 && static_cast<int>(misses_tmp_.size()) >= cpu_overflow_min_ && cpu_moe_raw_fn_ != nullptr) {
-        // Sort descending by token count so GPUs get high-reuse misses (m_e > 2) and CPU takes low-count tail misses.
+        // Sort descending by token count so GPUs get high-reuse misses (m_e > 2) and CPU takes lowest-count tail misses.
         std::sort(misses_tmp_.begin(), misses_tmp_.end(), [&](int a, int b) {
             return counts[a] > counts[b];
         });
-        int gpu_keep = std::max(static_cast<int>(lru_ranks_.size()), cpu_overflow_min_ - 1);
-        std::vector<int> kept;
-        kept.reserve(misses_tmp_.size());
-        for (int i = 0; i < static_cast<int>(misses_tmp_.size()); ++i) {
+        const int n_miss = static_cast<int>(misses_tmp_.size());
+        const int n_lru = std::max(1, static_cast<int>(lru_ranks_.size()));
+        const int gpu_keep = std::max(n_lru, cpu_overflow_min_ - 1);
+        std::vector<uint8_t> to_cpu(n_miss, 0);
+        int gpu_rem = n_miss;
+        double cpu_est_ms = 0.0;
+        for (int i = n_miss - 1; i >= gpu_keep; --i) {
             int e = misses_tmp_[i];
-            bool can_cpu = (i >= gpu_keep) &&
-                           (cpu_max_experts_ <= 0 || static_cast<int>(cpu_experts_.size()) < cpu_max_experts_) &&
-                           (cpu_max_tok_ <= 0 || counts[e] <= cpu_max_tok_);
-            if (can_cpu) {
-                cpu_experts_.push_back(static_cast<int64_t>(e));
-                ++cpu_overflows_;
-            } else {
-                kept.push_back(e);
-            }
+            if (cpu_max_experts_ > 0 && static_cast<int>(cpu_experts_.size()) >= cpu_max_experts_) break;
+            if (cpu_max_tok_ > 0 && counts[e] > cpu_max_tok_) continue;
+            double exp_ms = (counts[e] <= 1) ? 0.47 : 0.56;
+            double gpu_est_ms = 0.30 + 0.92 * (static_cast<double>(gpu_rem) / static_cast<double>(n_lru));
+            if (cpu_est_ms + exp_ms > gpu_est_ms) break;
+            to_cpu[i] = 1;
+            cpu_experts_.push_back(static_cast<int64_t>(e));
+            ++cpu_overflows_;
+            cpu_est_ms += exp_ms;
+            --gpu_rem;
+        }
+        std::vector<int> kept;
+        kept.reserve(gpu_rem);
+        for (int i = 0; i < n_miss; ++i) {
+            if (!to_cpu[i]) kept.push_back(misses_tmp_[i]);
         }
         misses_tmp_.swap(kept);
     }

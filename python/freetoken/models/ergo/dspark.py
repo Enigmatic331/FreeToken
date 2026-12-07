@@ -846,6 +846,7 @@ class ErgoDSparkDraft(BaseOP):
         *,
         all_greedy: bool,
         conf_thresh: float = 0.0,
+        confs_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         bs, steps, _ = pred_hidden.shape
         dev = pred_hidden.device
@@ -859,6 +860,16 @@ class ErgoDSparkDraft(BaseOP):
         prev = anchor.long()
         for j in range(steps):
             emb = w1[prev]  # [bs, rank]
+            if confs_out is not None and bs == 1 and self.confidence_head is not None:
+                if j == 0:
+                    confs_out[0].fill_(1.0)
+                else:
+                    confs_out[j].copy_(
+                        self.confidence_head.predict(
+                            pred_hidden[:, j],
+                            emb if self.config.confidence_head_with_markov else None,
+                        )[0]
+                    )
             if bs == 1 and conf_thresh > 0.0 and j >= 1 and self.confidence_head is not None:
                 conf_val = float(
                     self.confidence_head.predict(
@@ -1012,6 +1023,9 @@ class ErgoDSparkProposer(Proposer):
             and os.environ.get(_ENV_DSPARK_GRAPHS, "1").strip().lower() not in ("0", "false", "no", "off")
         )
         self.conf_thresh = float(os.environ.get(_ENV_SPEC_CONF_THRESH, "0.0"))
+        self._profile_conf = os.environ.get("FREETOKEN_ERGO_PROFILE", "0").strip() == "1"
+        self._conf_hist: list[list[float]] = []
+        self._keep_len_hist: list[int] = []
         self.num_slots = int(os.environ.get(_ENV_DSPARK_KV_SLOTS, str(_DEFAULT_KV_SLOTS)))
         self.kv_pool: ErgoDraftKVPool | None = None
         self.aux_buf: torch.Tensor | None = None
@@ -1197,6 +1211,7 @@ class ErgoDSparkProposer(Proposer):
             for blk in range(1, min(MAX_DECODE_ROWS, self.block) + 1)
         }
         self._g_tokens = torch.zeros((mr, self.k), dtype=torch.int64, device=dev)
+        self._g_confs = torch.ones((self.k,), dtype=torch.float32, device=dev)
         self._g_sup_ids = torch.zeros((mr, self.k, self.draft.SAMPLE_TOP_K), dtype=torch.int64, device=dev)
         self._g_sup_probs = torch.zeros((mr, self.k, self.draft.SAMPLE_TOP_K), dtype=torch.float32, device=dev)
         max_rows_x_splits = max(
@@ -1239,6 +1254,11 @@ class ErgoDSparkProposer(Proposer):
             attn_lse,
             None,
         )
+        confs_buf = (
+            self._g_confs[:cur_k]
+            if (bs == 1 and self.draft.confidence_head is not None and (self.conf_thresh > 0.0 or self._profile_conf))
+            else None
+        )
         tokens, sup_ids, sup_probs = self.draft._draft_tokens_with_mode(
             hidden[:, 1 : 1 + cur_k],
             self._g_anchor_ids[:bs],
@@ -1246,6 +1266,7 @@ class ErgoDSparkProposer(Proposer):
             self._g_greedy[:bs],
             all_greedy=all_greedy,
             conf_thresh=0.0,
+            confs_out=confs_buf,
         )
         self._g_tokens[:bs, :cur_k].copy_(tokens)
         if not all_greedy and sup_ids is not None and sup_probs is not None:
@@ -1292,7 +1313,7 @@ class ErgoDSparkProposer(Proposer):
         return graph
 
     def capture_graphs(self, bs_list: List[int], pool) -> None:
-        if not self.use_graphs or self.conf_thresh > 0.0 or not bs_list:
+        if not self.use_graphs or not bs_list:
             return
         if self._graph_pool is None and pool is not None:
             self._graph_pool = pool
@@ -1337,7 +1358,6 @@ class ErgoDSparkProposer(Proposer):
             self.use_graphs
             and self.kv_pool.is_cuda
             and block <= MAX_DECODE_ROWS
-            and not (bs == 1 and self.conf_thresh > 0.0)
             and bs <= self.config.max_running_req
         )
         if can_graph:
@@ -1362,13 +1382,37 @@ class ErgoDSparkProposer(Proposer):
                 self._g_temps[:bs].copy_(self._g_temps_pin[:bs], non_blocking=True)
                 self._g_greedy[:bs].copy_(self._g_greedy_pin[:bs], non_blocking=True)
             graph.replay()
-            tokens = self._g_tokens[:bs, :cur_k].clone()
+            keep_len = cur_k
+            if bs == 1 and self.draft.confidence_head is not None and (self.conf_thresh > 0.0 or self._profile_conf):
+                confs = self._g_confs[:cur_k].tolist()
+                if self.conf_thresh > 0.0:
+                    for j in range(1, cur_k):
+                        if confs[j] < self.conf_thresh:
+                            keep_len = j
+                            break
+                if self._profile_conf:
+                    self._conf_hist.append(confs)
+                    self._keep_len_hist.append(keep_len)
+                    if len(self._conf_hist) >= 20:
+                        n = len(self._conf_hist)
+                        cols = [sorted(row[j] for row in self._conf_hist if j < len(row)) for j in range(cur_k)]
+                        summary = ", ".join(
+                            f"j{j}:med={c[len(c)//2]:.3f}/p25={c[len(c)//4]:.3f}/p75={c[(3*len(c))//4]:.3f}"
+                            for j, c in enumerate(cols) if c
+                        )
+                        avg_k = sum(self._keep_len_hist) / n
+                        logger.info_rank0(
+                            f"ERGO_DSPARK_CONF ({n} bs=1 steps, thresh={self.conf_thresh:.2f}, avg_keep_k={avg_k:.2f}): {summary}"
+                        )
+                        self._conf_hist.clear()
+                        self._keep_len_hist.clear()
+            tokens = self._g_tokens[:bs, :keep_len].clone()
             if all_greedy:
                 return SpecProposal(tokens)
             return SpecProposal(
                 tokens,
-                self._g_sup_ids[:bs, :cur_k].clone(),
-                self._g_sup_probs[:bs, :cur_k].clone(),
+                self._g_sup_ids[:bs, :keep_len].clone(),
+                self._g_sup_probs[:bs, :keep_len].clone(),
             )
 
         starts = torch.tensor(starts_cpu, dtype=torch.int64, device=self.device)

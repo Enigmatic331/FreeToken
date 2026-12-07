@@ -1256,6 +1256,10 @@ class ErgoDualCMPCoordinator:
         max_k = int(self._spec_num_steps or 0)
         shapes: list[tuple[int, int]] = [(1, 1)]
         if max_k > 0:
+            conf_thresh = float(os.environ.get("FREETOKEN_ERGO_SPEC_CONF_THRESH", "0.0"))
+            if conf_thresh > 0.0:
+                for rpr in range(2, max_k + 1):
+                    shapes.append((1, rpr))
             shapes.append((1, max_k + 1))
             if max_bs >= 2:
                 shapes.append((2, min(max_k, 4) + 1))
