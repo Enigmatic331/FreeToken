@@ -11,7 +11,9 @@ namespace py = pybind11;
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <stdexcept>
 
 #include "quant/ergo_norm.cuh"
@@ -111,6 +113,12 @@ ErgoDecodeDispatcher::ErgoDecodeDispatcher(
     TORCH_CHECK(expert_norm_cpu_.is_contiguous() && expert_norm_cpu_.scalar_type() == at::kFloat);
     expert_norm_cpu_p_ = expert_norm_cpu_.data_ptr<float>();
 
+    if (const char* rio = std::getenv("FREETOKEN_ERGO_REMOTE_IO_MS")) {
+        if (*rio != '\0') {
+            remote_io_ms_ = std::max(0.0, std::strtod(rio, nullptr));
+        }
+    }
+
     d2h_stream_ = reinterpret_cast<cudaStream_t>(d2h_stream_ptr);
     c10::cuda::CUDAGuard dev_guard(static_cast<int8_t>(primary_cpu_part_.device().index()));
     check_cuda(cudaEventCreateWithFlags(&inputs_ready_ev_, cudaEventDisableTiming), "create inputs_ready_ev");
@@ -157,6 +165,14 @@ void ErgoDecodeDispatcher::shutdown() {
     }
     if (primary_rank_idx_ >= 0 && primary_rank_idx_ < static_cast<int>(ranks_.size())) {
         cudaSetDevice(ranks_[primary_rank_idx_].dev_idx);
+    } else if (primary_cpu_part_.defined() && primary_cpu_part_.is_cuda()) {
+        cudaSetDevice(primary_cpu_part_.device().index());
+    }
+    for (auto& rk : ranks_) {
+        if (rk.h2d_back_ev) {
+            cudaEventDestroy(rk.h2d_back_ev);
+            rk.h2d_back_ev = nullptr;
+        }
     }
     if (inputs_ready_ev_) {
         cudaEventDestroy(inputs_ready_ev_);
@@ -180,6 +196,10 @@ void ErgoDecodeDispatcher::set_cpu_overflow(
     cpu_max_tok_ = cpu_max_tok;
     cpu_threads_ = cpu_threads;
     cpu_moe_raw_fn_ = reinterpret_cast<CpuMoeRawFn>(cpu_moe_raw_ptr);
+}
+
+void ErgoDecodeDispatcher::set_remote_io_ms(double ms) {
+    remote_io_ms_ = std::max(0.0, ms);
 }
 
 void ErgoDecodeDispatcher::add_rank(
@@ -344,6 +364,10 @@ void ErgoDecodeDispatcher::add_rank(
     check_cuda(cudaEventCreate(&rk.prof_start_ev), "create prof_start_ev");
     check_cuda(cudaEventCreate(&rk.prof_end_ev), "create prof_end_ev");
     rk.events_ready = true;
+    if (!is_primary) {
+        c10::cuda::CUDAGuard pri_guard(static_cast<int8_t>(primary_cpu_part_.device().index()));
+        check_cuda(cudaEventCreateWithFlags(&rk.h2d_back_ev, cudaEventDisableTiming), "create h2d_back_ev");
+    }
 
     rk.assigned.reserve(E_);
     rk.h2d.reserve(E_);
@@ -599,10 +623,11 @@ void ErgoDecodeDispatcher::resolve_step(int moe_idx, const std::vector<int>& uni
         auto rank_est_ms = [&](int r) -> double {
             double inv_spd = 1.0 / std::max(0.25, ranks_[r].speed);
             int mc_next = miss_cnt[r] + 1;
+            double io_ms = (ranks_[r].is_primary || (hit_cnt[r] + mc_next) <= 0) ? 0.0 : remote_io_ms_;
             double hit_ms = static_cast<double>(hit_cnt[r]) * 0.055 * inv_spd;
             double h2d_ms = static_cast<double>(mc_next) * 0.80;
             double miss_comp_ms = (0.12 + static_cast<double>(mc_next) * 0.055) * inv_spd;
-            double score = std::max(hit_ms, h2d_ms) + miss_comp_ms;
+            double score = io_ms + std::max(hit_ms, h2d_ms) + miss_comp_ms;
             if (slrus_[r].cap < 64 && has_large_lru_) score += 2.0;
             return score;
         };
@@ -1070,21 +1095,50 @@ at::Tensor ErgoDecodeDispatcher::forward_decode(
         }
     }
 
-    // Reduce helper outputs back in deterministic rank order onto caller's Primary stream
-    {
-        c10::cuda::CUDAStreamGuard g(pri_c10);
+    // Stage 1: poll active helpers in completion order and immediately queue H2D back onto pri.copy_stream
+    // Stage 2: wait per-rank h2d_back_ev on pri_stream and reduce in strict deterministic rank order 0..R-1
+    if (active_cnt > 0) {
+        int pending[16];
+        int n_pend = 0;
         for (const auto& rk : ranks_) {
-            if (!rk.step_active) continue;
-            check_cuda(cudaEventSynchronize(rk.done_ev), "sync helper done_ev");
-            check_cuda(
-                cudaMemcpyAsync(
-                    rk.primary_part_ptr,
-                    rk.pin_out_ptr,
-                    static_cast<size_t>(M) * H_ * sizeof(float),
-                    cudaMemcpyHostToDevice,
-                    pri_stream),
-                "helper part H2D");
-            out.add_(rk.primary_part.slice(0, 0, M));
+            if (rk.step_active) {
+                pending[n_pend++] = rk.rank_idx;
+            }
+        }
+        while (n_pend > 0) {
+            int next_pend = 0;
+            for (int i = 0; i < n_pend; ++i) {
+                int r = pending[i];
+                RankState& rk = ranks_[r];
+                cudaError_t q = cudaEventQuery(rk.done_ev);
+                if (q == cudaSuccess) {
+                    check_cuda(
+                        cudaMemcpyAsync(
+                            rk.primary_part_ptr,
+                            rk.pin_out_ptr,
+                            static_cast<size_t>(M) * H_ * sizeof(float),
+                            cudaMemcpyHostToDevice,
+                            pri.copy_stream),
+                        "helper part H2D");
+                    check_cuda(cudaEventRecord(rk.h2d_back_ev, pri.copy_stream), "record h2d_back_ev");
+                } else if (q == cudaErrorNotReady) {
+                    pending[next_pend++] = r;
+                } else {
+                    check_cuda(q, "query helper done_ev");
+                }
+            }
+            n_pend = next_pend;
+            if (n_pend > 0) {
+                _mm_pause();
+            }
+        }
+        {
+            c10::cuda::CUDAStreamGuard g(pri_c10);
+            for (const auto& rk : ranks_) {
+                if (!rk.step_active) continue;
+                check_cuda(cudaStreamWaitEvent(pri_stream, rk.h2d_back_ev, 0), "wait h2d_back_ev");
+                out.add_(rk.primary_part.slice(0, 0, M));
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import os
 import torch
 
 from freetoken.kernel.exl3 import require_exl3
+from freetoken.kernel.pinned import alloc_pinned_tensor
 
 # MOE_ACT_RELU2_NOGATE / MOE_COOP_ACT_RELU2 enum in exl3_moe*.cuh
 ERGO_EXL3_ACT_RELU2 = 2
@@ -81,6 +82,15 @@ class EXL3DeviceWorkspace:
         self._rec_w_buf: torch.Tensor | None = None
         self._rec_inter_f16: torch.Tensor | None = None
         self._rec_inter_cap = 0
+        self._rec_ring_slots = 32
+        self._rec_ring_idx = 0
+        self._rec_e_idx_pin = alloc_pinned_tensor(self._rec_ring_slots, num_experts, dtype=torch.int64)
+        self._rec_e_idx_np = self._rec_e_idx_pin.numpy()
+        self._rec_e_idx_dev = torch.empty((num_experts,), dtype=torch.int64, device=device)
+
+    def rec_thresh_for_m(self, m: int, rec_thresh: int | None = None) -> int:
+        r = self._default_rec_thresh if rec_thresh is None else int(rec_thresh)
+        return r if (r > 0 and m >= r) else 0
 
     def ensure_prefill(self, max_tokens_per_expert: int, total_assignments: int) -> int:
         m = max(1, max_tokens_per_expert)
@@ -137,11 +147,15 @@ class EXL3DeviceWorkspace:
                     self._rec_inter_f16 = torch.empty((need_rows * I,), dtype=torch.float16, device=self.device)
                     self._rec_inter_cap = need_rows
 
-        e_idx_all = torch.tensor([x[0] for x in rec_items], dtype=torch.int64, device=self.device)
+        slot = self._rec_ring_idx % self._rec_ring_slots
+        self._rec_ring_idx += 1
+        n_rec = len(rec_items)
+        self._rec_e_idx_np[slot, :n_rec] = [x[0] for x in rec_items]
+        e_idx_all = self._rec_e_idx_dev[:n_rec]
+        e_idx_all.copy_(self._rec_e_idx_pin[slot, :n_rec], non_blocking=True)
         inv_act = 1.0 / ERGO_EXL3_ACT_SCALE
 
         idx = 0
-        n_rec = len(rec_items)
         while idx < n_rec:
             lo = idx
             tot_m = rec_items[idx][2]
@@ -306,19 +320,15 @@ class EXL3DeviceWorkspace:
         rec_thresh: int | None = None,
         local_counts: list[int] | None = None,
         accumulate: bool = False,
+        pre_sorted: tuple[torch.Tensor, torch.Tensor, list[int], list[int], dict[int, int]] | None = None,
     ) -> torch.Tensor:
         """Prefill-scale EXL3 MoE path: reconstruct+cuBLAS for heavy experts, `exl3_moe` for small tails."""
         exl3 = self._exl3
         u_trellis, u_suh, u_svh = u_trellis.contiguous(), u_suh.contiguous(), u_svh.contiguous()
         d_trellis, d_suh, d_svh = d_trellis.contiguous(), d_suh.contiguous(), d_svh.contiguous()
-        M, K = ids_i64.shape
+        M = int(x_fp16.shape[0])
+        K = int(ids_i64.shape[1]) if ids_i64.numel() > 0 else self.top_k
         E = int(u_trellis.shape[0])
-        flat_expert = ids_i64.reshape(-1).contiguous()
-
-        # Assignments sorted by expert bin (SENTINEL = E for skipped slots < 0).
-        safe_bin = torch.where((flat_expert >= 0) & (flat_expert < E), flat_expert, E)
-        expert_count = torch.bincount(safe_bin, minlength=E + 1).to(torch.int64)
-        real_counts = expert_count[:E]
 
         if not accumulate:
             if shared_out is not None:
@@ -327,6 +337,50 @@ class EXL3DeviceWorkspace:
                 out_fp32.zero_()
         elif shared_out is not None:
             out_fp32.add_(shared_out)
+
+        r_thresh = self._default_rec_thresh if rec_thresh is None else int(rec_thresh)
+        rec_items: list[tuple[int, int, int]] = []
+        small_act_list: list[int] = []
+        counts_l: list[int] | None = local_counts if (local_counts is not None and len(local_counts) == E) else None
+        used_reconstruct = False
+
+        # Sort-once fast path: reuse rank-wide global sort for heavy experts without local argsort/LUT H2D.
+        if pre_sorted is not None and r_thresh > 0 and M >= r_thresh:
+            g_token_sorted, g_w_sorted_f32, g_starts_l, g_counts_l, pre_local_map = pre_sorted
+            for g_e, loc_e in pre_local_map.items():
+                cnt = g_counts_l[g_e]
+                if cnt >= r_thresh:
+                    rec_items.append((loc_e, g_starts_l[g_e], cnt))
+                elif cnt > 0:
+                    small_act_list.append(loc_e)
+            if not rec_items and not small_act_list:
+                return out_fp32
+            if rec_items:
+                rec_items.sort(key=lambda it: it[2], reverse=True)
+                self._run_prefill_reconstruct(
+                    rec_items,
+                    x_fp16,
+                    g_token_sorted,
+                    g_w_sorted_f32,
+                    norm_scales,
+                    u_trellis,
+                    u_suh,
+                    u_svh,
+                    d_trellis,
+                    d_suh,
+                    d_svh,
+                    out_fp32,
+                    eps,
+                )
+                used_reconstruct = True
+                if not small_act_list:
+                    return out_fp32
+
+        flat_expert = ids_i64.reshape(-1).contiguous()
+        # Assignments sorted by expert bin (SENTINEL = E for skipped slots < 0).
+        safe_bin = torch.where((flat_expert >= 0) & (flat_expert < E), flat_expert, E)
+        expert_count = torch.bincount(safe_bin, minlength=E + 1).to(torch.int64)
+        real_counts = expert_count[:E]
 
         if tier_specs is not None:
             num_active = sum(int(t[1].numel()) for t in tier_specs)
@@ -352,14 +406,8 @@ class EXL3DeviceWorkspace:
         expert_start[0] = 0
         torch.cumsum(expert_count[:-1], dim=0, out=expert_start[1:])
 
-        r_thresh = self._default_rec_thresh if rec_thresh is None else int(rec_thresh)
-        rec_items: list[tuple[int, int, int]] = []
-        small_act_list: list[int] = []
-        counts_l: list[int] | None = local_counts if (local_counts is not None and len(local_counts) == E) else None
-        used_reconstruct = False
-
-        # Partition heavy experts (m >= r_thresh) to reconstruct+cuBLAS when M can reach r_thresh
-        if r_thresh > 0 and M >= r_thresh:
+        # Partition heavy experts (m >= r_thresh) to reconstruct+cuBLAS when not already handled via pre_sorted.
+        if not used_reconstruct and not small_act_list and r_thresh > 0 and M >= r_thresh:
             if counts_l is not None:
                 starts_l = [0] * E
                 acc = 0

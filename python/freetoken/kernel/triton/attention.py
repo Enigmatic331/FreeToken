@@ -134,6 +134,11 @@ def _num_sms(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_sm80_cuda(device_index: int) -> bool:
+    return not is_rocm() and torch.cuda.get_device_capability(device_index) < (8, 9)
+
+
 def decode_kv_split_cap(
     batch: int, num_q_heads: int, num_kv_heads: int, device_index: int, kv_format: KVFormat = NONE,
 ) -> int:
@@ -1164,8 +1169,12 @@ def extend_paged_attention(
     # Tile size is shared-memory bound: keep the fast (large) tiles on GPUs whose opt-in
     # shared memory fits them, shrink on consumer GPUs (sm_89 ~99KB) where the default
     # 128x64 overflows once head_dim >= 256 (e.g. gemma4: SWA 256, full-attention 512).
+    ext_warps, ext_stages = 8, 1
     if kv_format.quantized:
         block_m, block_n = _quantized_extend_tile(head_dim, block_d, block_ends is not None)
+        if kv_format.name == "fp8_per_token_head" and head_dim <= 128 and _is_sm80_cuda(q.device.index):
+            # SM80 FP8 E4M3 emulation runs ~32% faster with 128x32 s=2 w=4 (bit-exact, 0 extra VRAM).
+            block_m, block_n, ext_warps, ext_stages = 128, 32, 4, 2
     else:
         block_m, block_n = _select_extend_tile(
             head_dim, block_d, _optin_smem_bytes(q.device.index)
@@ -1220,8 +1229,8 @@ def extend_paged_attention(
             SLIDING_WINDOW=sliding_window or 0,
             HAS_SINKS=sinks is not None,
             HAS_BLOCKS=block_ends is not None,
-            num_warps=8,
-            num_stages=1,
+            num_warps=ext_warps,
+            num_stages=ext_stages,
         )
         return o
 
@@ -1260,8 +1269,8 @@ def extend_paged_attention(
         SLIDING_WINDOW=sliding_window or 0,
         HAS_SINKS=sinks is not None,
         HAS_BLOCKS=block_ends is not None,
-        num_warps=8,
-        num_stages=1,
+        num_warps=ext_warps,
+        num_stages=ext_stages,
     )
     return o
 

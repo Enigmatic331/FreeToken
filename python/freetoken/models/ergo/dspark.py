@@ -17,12 +17,20 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Iterable, List
 
+import numpy as np
 import safetensors
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from freetoken.engine.sample import make_device_tensor
-from freetoken.kernel.triton.attention import extend_paged_attention
+from freetoken.kernel.triton.attention import (
+    MAX_DECODE_ROWS,
+    decode_kv_split_cap,
+    decode_paged_attention,
+    extend_paged_attention,
+)
 from freetoken.kvcache.format import NONE as KV_FORMAT_NONE
 from freetoken.layers import LinearQKVMerged, LinearReplicated, LinearRowParallel, OPList, RMSNorm, RMSNormFused
 from freetoken.layers.base import BaseOP
@@ -43,6 +51,7 @@ logger = init_logger(__name__)
 _ENV_DSPARK_KV_SLOTS = "FREETOKEN_ERGO_DSPARK_KV_SLOTS"
 _ENV_DSPARK_TAP_OFFSET = "FREETOKEN_ERGO_DSPARK_TAP_OFFSET"
 _ENV_DSPARK_ROPE_NEOX = "FREETOKEN_ERGO_DSPARK_ROPE_NEOX"
+_ENV_DSPARK_GRAPHS = "FREETOKEN_ERGO_DSPARK_GRAPHS"
 _ENV_SPEC_ADAPTIVE = "FREETOKEN_ERGO_SPEC_ADAPTIVE"
 _ENV_SPEC_CONF_THRESH = "FREETOKEN_ERGO_SPEC_CONF_THRESH"
 
@@ -150,8 +159,44 @@ def _apply_rope_bf16(x: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Te
     return torch.stack((out0, out1), dim=-1).reshape_as(x).to(x.dtype)
 
 
+@triton.jit
+def _gather_ring_and_scratch_kv_indices_kernel(
+    slot_table_ptr,
+    rows_ptr,
+    lo_ptr,
+    prefix_lens_ptr,
+    kv_indptr_ptr,
+    out_indices_ptr,
+    pt_stride,
+    ring_len,
+    scratch_base,
+    block_size,
+    cur_block,
+    BLOCK: tl.constexpr,
+):
+    batch_id = tl.program_id(0)
+    chunk_id = tl.program_id(1)
+    n_chunks = tl.num_programs(1)
+    row = tl.load(rows_ptr + batch_id)
+    lo = tl.load(lo_ptr + batch_id)
+    plen = tl.load(prefix_lens_ptr + batch_id)
+    dst_start = tl.load(kv_indptr_ptr + batch_id)
+    total = plen + cur_block
+    src_row = slot_table_ptr + row.to(tl.int64) * pt_stride
+    row_scratch = scratch_base + row * block_size
+    for off in range(chunk_id * BLOCK, total, n_chunks * BLOCK):
+        cols = off + tl.arange(0, BLOCK)
+        mask = cols < total
+        is_prefix = cols < plen
+        ring_idx = (lo + cols) % ring_len
+        prefix_slot = tl.load(src_row + ring_idx, mask=mask & is_prefix, other=0)
+        scratch_slot = row_scratch + (cols - plen)
+        val = tl.where(is_prefix, prefix_slot, scratch_slot).to(tl.int32)
+        tl.store(out_indices_ptr + dst_start + cols, val, mask=mask)
+
+
 class ErgoDraftKVPool:
-    """Dedicated paged BF16 sliding-window KV pool on `cuda:0` for `Ergo-dspark`."""
+    """Dedicated paged BF16 sliding-window KV pool with GPU ring table + reserved block scratch slots."""
 
     def __init__(
         self,
@@ -168,6 +213,9 @@ class ErgoDraftKVPool:
     ) -> None:
         self.num_layers = num_layers
         self.num_slots = num_slots
+        self.scratch_base = num_slots
+        self.scratch_slots = max_rows * block_size
+        self.total_slots = num_slots + self.scratch_slots
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.max_rows = max_rows
@@ -176,12 +224,19 @@ class ErgoDraftKVPool:
         self.ring_len = window + block_size
         self.dtype = dtype
         self.device = device
+        self.is_cuda = device.type == "cuda"
 
-        # Slot 0 is reserved sentinel; slots 1..num_slots-1 are allocatable.
-        self.k_cache = torch.zeros((num_layers, num_slots, num_kv_heads, head_dim), dtype=dtype, device=device)
-        self.v_cache = torch.zeros((num_layers, num_slots, num_kv_heads, head_dim), dtype=dtype, device=device)
+        # Slot 0 is reserved sentinel; 1..num_slots-1 allocatable; num_slots..total_slots-1 block scratch.
+        self.k_cache = torch.zeros((num_layers, self.total_slots, num_kv_heads, head_dim), dtype=dtype, device=device)
+        self.v_cache = torch.zeros((num_layers, self.total_slots, num_kv_heads, head_dim), dtype=dtype, device=device)
 
         self.slot_table = torch.full((max_rows, self.ring_len), -1, dtype=torch.int32, device="cpu")
+        self.slot_table_np = self.slot_table.numpy()
+        self.slot_table_gpu = (
+            torch.full((max_rows, self.ring_len), -1, dtype=torch.int32, device=device)
+            if self.is_cuda
+            else self.slot_table
+        )
         self.free_slots: list[int] = list(range(num_slots - 1, 0, -1))
         self.ctx_start: dict[int, int] = {}
         self.ctx_end: dict[int, int] = {}
@@ -196,11 +251,13 @@ class ErgoDraftKVPool:
         return len(self.free_slots)
 
     def release_row(self, row: int) -> None:
-        tbl = self.slot_table[row]
+        tbl = self.slot_table_np[row]
         valid = tbl[tbl >= 0].tolist()
         if valid:
             self.free_slots.extend(valid)
-            tbl.fill_(-1)
+            tbl.fill(-1)
+        if self.is_cuda:
+            self.slot_table_gpu[row].fill_(-1)
         self.ctx_start.pop(row, None)
         self.ctx_end.pop(row, None)
         self.row_uid.pop(row, None)
@@ -209,12 +266,12 @@ class ErgoDraftKVPool:
         lo = self.ctx_start.get(row, until_pos)
         if lo >= until_pos:
             return 0
-        tbl = self.slot_table[row]
+        tbl = self.slot_table_np[row]
         freed = 0
         rl = self.ring_len
         for p in range(lo, until_pos):
             idx = p % rl
-            s = int(tbl[idx].item())
+            s = int(tbl[idx])
             if s >= 0:
                 self.free_slots.append(s)
                 tbl[idx] = -1
@@ -277,26 +334,38 @@ class ErgoDraftKVPool:
             self._evict_oldest_from(row, keep_floor)
 
         rl = self.ring_len
-        tbl = self.slot_table[row]
+        tbl = self.slot_table_np[row]
+        start_floor = self.ctx_start[row]
         missing_count = 0
         for p in positions_list:
-            if p >= self.ctx_start[row] and int(tbl[p % rl].item()) < 0:
+            if p >= start_floor and int(tbl[p % rl]) < 0:
                 missing_count += 1
         if missing_count > len(self.free_slots):
             self._reclaim_for_need(missing_count, row)
 
         out_slots = []
+        up_idx: list[int] = []
+        up_vals: list[int] = []
         for p in positions_list:
-            if p < self.ctx_start[row]:
+            if p < start_floor:
                 # Position dropped from trimmed sliding window -> route writes safely to sentinel 0.
                 out_slots.append(0)
                 continue
             idx = p % rl
-            cur = int(tbl[idx].item())
+            cur = int(tbl[idx])
             if cur < 0:
                 cur = self.free_slots.pop()
                 tbl[idx] = cur
+                up_idx.append(idx)
+                up_vals.append(cur)
             out_slots.append(cur)
+        if self.is_cuda and up_idx:
+            # Mirror newly allocated ring slots to GPU table cleanly in one device write.
+            self.slot_table_gpu[row].index_copy_(
+                0,
+                torch.tensor(up_idx, dtype=torch.int64, device=self.device),
+                torch.tensor(up_vals, dtype=torch.int32, device=self.device),
+            )
         self.ctx_end[row] = max(self.ctx_end.get(row, 0), max_p + 1)
         return torch.tensor(out_slots, dtype=torch.int64, device=self.device)
 
@@ -305,6 +374,47 @@ class ErgoDraftKVPool:
             return
         self.k_cache[layer].index_copy_(0, slot_ids, k_new)
         self.v_cache[layer].index_copy_(0, slot_ids, v_new)
+
+    def context_spans(self, rows_list: list[int], starts_list: list[int]) -> tuple[list[int], list[int]]:
+        """Return per-request ``(lo_positions, prefix_lens)`` from CPU metadata with zero slot-looping."""
+        lo_list: list[int] = []
+        plen_list: list[int] = []
+        for row, start in zip(rows_list, starts_list, strict=True):
+            lo = max(self.ctx_start.get(row, start), start - self.window)
+            hi = min(self.ctx_end.get(row, start), start)
+            lo_list.append(lo)
+            plen_list.append(max(0, hi - lo))
+        return lo_list, plen_list
+
+    def gather_context_and_scratch_gpu(
+        self,
+        rows_gpu: torch.Tensor,
+        lo_gpu: torch.Tensor,
+        plen_gpu: torch.Tensor,
+        cur_block: int,
+        kv_indptr_out: torch.Tensor,
+        kv_indices_out: torch.Tensor,
+    ) -> None:
+        """Populate ``kv_indptr_out`` and ``kv_indices_out`` on GPU cleanly (100% graph-capturable)."""
+        bs = rows_gpu.shape[0]
+        kv_lens = plen_gpu + cur_block
+        kv_indptr_out[:1].zero_()
+        torch.cumsum(kv_lens, dim=0, out=kv_indptr_out[1:])
+        chunks = 8
+        _gather_ring_and_scratch_kv_indices_kernel[(bs, chunks)](
+            self.slot_table_gpu,
+            rows_gpu,
+            lo_gpu,
+            plen_gpu,
+            kv_indptr_out,
+            kv_indices_out,
+            self.slot_table_gpu.stride(0),
+            self.ring_len,
+            self.scratch_base,
+            self.block_size,
+            cur_block,
+            BLOCK=1024,
+        )
 
     def get_context_indices(
         self, rows_list: list[int], starts_list: list[int]
@@ -317,8 +427,8 @@ class ErgoDraftKVPool:
             lo = max(self.ctx_start.get(row, start), start - self.window)
             hi = min(self.ctx_end.get(row, start), start)
             if hi > lo:
-                tbl = self.slot_table[row]
-                row_slots = [int(tbl[p % rl].item()) for p in range(lo, hi)]
+                tbl = self.slot_table_np[row]
+                row_slots = [int(tbl[p % rl]) for p in range(lo, hi)]
                 row_slots = [s for s in row_slots if s >= 0]
             else:
                 row_slots = []
@@ -423,6 +533,8 @@ class ErgoDSparkDraft(BaseOP):
         self._mask_embed_gpu: torch.Tensor | None = None
         self._kv_all: torch.Tensor | None = None
         self._k_norms: torch.Tensor | None = None
+        self._attn_logits_buf: torch.Tensor | None = None
+        self._attn_lse_buf: torch.Tensor | None = None
 
     @classmethod
     def load(cls, config: ErgoDSparkConfig, target_model, model_path: str, device: torch.device, dtype: torch.dtype) -> ErgoDSparkDraft:
@@ -530,6 +642,100 @@ class ErgoDSparkDraft(BaseOP):
                 k_i = _apply_rope_bf16(k_i, pos_c, self._cos_sin, self.rope_neox)
                 pool.store_kv(i, slots_c, k_i, v_i)
 
+    def _ensure_decode_attn_bufs(self, total_rows: int, splits: int) -> tuple[torch.Tensor, torch.Tensor]:
+        c = self.config
+        need_logits = total_rows * c.num_heads * splits * c.head_dim
+        need_lse = total_rows * c.num_heads * splits
+        if self._attn_logits_buf is None or self._attn_logits_buf.numel() < need_logits:
+            self._attn_logits_buf = torch.empty((need_logits,), dtype=torch.float32, device=self._device)
+        if self._attn_lse_buf is None or self._attn_lse_buf.numel() < need_lse:
+            self._attn_lse_buf = torch.empty((need_lse,), dtype=torch.float32, device=self._device)
+        return (
+            self._attn_logits_buf[:need_logits].view(total_rows, c.num_heads, splits, c.head_dim),
+            self._attn_lse_buf[:need_lse].view(total_rows, c.num_heads, splits),
+        )
+
+    def _forward_block_layers(
+        self,
+        anchor_emb: torch.Tensor,
+        starts: torch.Tensor,
+        pool: ErgoDraftKVPool,
+        block: int,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        qo_indptr: torch.Tensor,
+        scratch_slots: torch.Tensor | None,
+        q_positions: torch.Tensor | None,
+        attn_logits: torch.Tensor | None,
+        attn_lse: torch.Tensor | None,
+        block_ends: torch.Tensor | None,
+    ) -> torch.Tensor:
+        assert self._cos_sin is not None and self._rotary is not None and self._mask_embed_gpu is not None
+        c = self.config
+        bs = anchor_emb.shape[0]
+        dev = self._device
+        x = self._mask_embed_gpu.expand(bs, block, -1).clone()
+        x[:, 0] = anchor_emb
+        x = x.view(bs * block, -1)
+        pos_i64 = (starts.view(-1, 1) + torch.arange(block, device=dev, dtype=torch.int64)).reshape(-1)
+        scale = c.head_dim**-0.5
+        use_decode = scratch_slots is not None and q_positions is not None and attn_logits is not None and attn_lse is not None
+
+        residual = None
+        with torch.cuda.device(dev):
+            for i, layer in enumerate(self.layers.op_list):
+                attn = layer.self_attn
+                h, residual = layer.input_layernorm.forward(x, residual)
+                qkv = attn.qkv_proj.forward(h)
+                q = qkv[:, : attn.q_size].reshape(-1, c.head_dim).contiguous()
+                k = qkv[:, attn.q_size : attn.q_size + attn.kv_size].reshape(-1, c.head_dim).contiguous()
+                v = qkv[:, attn.q_size + attn.kv_size :].view(bs * block, c.num_kv_heads, c.head_dim)
+                q_2d = attn.q_norm.forward(q).contiguous().view(bs * block, attn.q_size)
+                k_2d = attn.k_norm.forward(k).contiguous().view(bs * block, attn.kv_size)
+                self._rotary.forward(pos_i64, q_2d, k_2d)
+                q = q_2d.view(bs * block, c.num_heads, c.head_dim)
+                k = k_2d.view(bs * block, c.num_kv_heads, c.head_dim)
+                if use_decode:
+                    pool.k_cache[i].index_copy_(0, scratch_slots, k)
+                    pool.v_cache[i].index_copy_(0, scratch_slots, v)
+                    o = decode_paged_attention(
+                        q,
+                        pool.k_cache[i],
+                        pool.v_cache[i],
+                        kv_indptr,
+                        kv_indices,
+                        q_positions,
+                        attn_logits,
+                        attn_lse,
+                        scale,
+                        sliding_window=None,
+                        kv_format=KV_FORMAT_NONE,
+                        qo_indptr=qo_indptr,
+                        max_q_len=block,
+                    )
+                else:
+                    o = extend_paged_attention(
+                        q,
+                        pool.k_cache[i],
+                        pool.v_cache[i],
+                        qo_indptr,
+                        kv_indptr,
+                        kv_indices,
+                        prefix_lens,
+                        block,
+                        scale,
+                        k_extend=k,
+                        v_extend=v,
+                        block_ends=block_ends,
+                        kv_format=KV_FORMAT_NONE,
+                    )
+                o = attn.o_proj.forward(o.reshape(bs * block, attn.q_size))
+                h, residual = layer.post_attention_layernorm.forward(o, residual)
+                x = layer.mlp.forward(h)
+            out, _ = self.norm.forward(x, residual)
+        return out.view(bs, block, -1)
+
     def forward_block(
         self,
         anchor: torch.Tensor,
@@ -539,57 +745,55 @@ class ErgoDSparkDraft(BaseOP):
         *,
         block_size: int | None = None,
         starts_cpu: list[int] | None = None,
+        anchor_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self._cos_sin is not None and self._rotary is not None and self._mask_embed_gpu is not None
         c = self.config
         bs = anchor.shape[0]
         block = block_size if block_size is not None else c.block_size
         dev = self._device
-        x = self._mask_embed_gpu.expand(bs, block, -1).clone()
-        x[:, 0] = self._lookup_embeds(anchor)
-        x = x.view(bs * block, -1)
-
+        emb = anchor_emb if anchor_emb is not None else self._lookup_embeds(anchor)
         starts_list = [int(s) for s in (starts_cpu if starts_cpu is not None else starts.detach().to("cpu").tolist())]
-        kv_indptr, kv_indices, prefix_lens = pool.get_context_indices(rows_list, starts_list)
         qo_indptr = torch.arange(bs + 1, dtype=torch.int32, device=dev) * block
-        block_ends = (prefix_lens + block).to(torch.int32).repeat_interleave(block)
-        positions = (starts.view(-1, 1) + torch.arange(block, device=dev)).reshape(-1).to(torch.int32)
-        pos_i64 = positions.long()
-        scale = c.head_dim**-0.5
 
-        residual = None
-        for i, layer in enumerate(self.layers.op_list):
-            attn = layer.self_attn
-            h, residual = layer.input_layernorm.forward(x, residual)
-            qkv = attn.qkv_proj.forward(h)
-            q = qkv[:, : attn.q_size].reshape(-1, c.head_dim).contiguous()
-            k = qkv[:, attn.q_size : attn.q_size + attn.kv_size].reshape(-1, c.head_dim).contiguous()
-            v = qkv[:, attn.q_size + attn.kv_size :].view(bs * block, c.num_kv_heads, c.head_dim)
-            q_2d = attn.q_norm.forward(q).contiguous().view(bs * block, attn.q_size)
-            k_2d = attn.k_norm.forward(k).contiguous().view(bs * block, attn.kv_size)
-            self._rotary.forward(pos_i64, q_2d, k_2d)
-            q = q_2d.view(bs * block, c.num_heads, c.head_dim)
-            k = k_2d.view(bs * block, c.num_kv_heads, c.head_dim)
-            o = extend_paged_attention(
-                q,
-                pool.k_cache[i],
-                pool.v_cache[i],
-                qo_indptr,
+        if dev.type == "cuda" and pool.is_cuda and block <= MAX_DECODE_ROWS:
+            lo_list, plen_list = pool.context_spans(rows_list, starts_list)
+            rows_gpu = torch.tensor(rows_list, dtype=torch.int32, device=dev)
+            lo_gpu = torch.tensor(lo_list, dtype=torch.int32, device=dev)
+            plen_gpu = torch.tensor(plen_list, dtype=torch.int32, device=dev)
+            kv_indptr = torch.empty((bs + 1,), dtype=torch.int32, device=dev)
+            max_kv = sum(plen_list) + bs * block
+            kv_indices = torch.empty((max(1, max_kv),), dtype=torch.int32, device=dev)
+            pool.gather_context_and_scratch_gpu(rows_gpu, lo_gpu, plen_gpu, block, kv_indptr, kv_indices)
+            scratch_slots = (
+                pool.scratch_base
+                + rows_gpu.to(torch.int64).unsqueeze(1) * pool.block_size
+                + torch.arange(block, dtype=torch.int64, device=dev).unsqueeze(0)
+            ).reshape(-1)
+            q_positions = (plen_gpu + block - 1).repeat_interleave(block)
+            splits = decode_kv_split_cap(bs, c.num_heads, c.num_kv_heads, dev.index, KV_FORMAT_NONE)
+            attn_logits, attn_lse = self._ensure_decode_attn_bufs(bs * block, splits)
+            return self._forward_block_layers(
+                emb,
+                starts,
+                pool,
+                block,
                 kv_indptr,
                 kv_indices,
-                prefix_lens,
-                block,
-                scale,
-                k_extend=k,
-                v_extend=v,
-                block_ends=block_ends,
-                kv_format=KV_FORMAT_NONE,
+                plen_gpu,
+                qo_indptr,
+                scratch_slots,
+                q_positions,
+                attn_logits,
+                attn_lse,
+                None,
             )
-            o = attn.o_proj.forward(o.reshape(bs * block, attn.q_size))
-            h, residual = layer.post_attention_layernorm.forward(o, residual)
-            x = layer.mlp.forward(h)
-        out, _ = self.norm.forward(x, residual)
-        return out.view(bs, block, -1)
+
+        kv_indptr, kv_indices, prefix_lens = pool.get_context_indices(rows_list, starts_list)
+        block_ends = (prefix_lens + block).to(torch.int32).repeat_interleave(block)
+        return self._forward_block_layers(
+            emb, starts, pool, block, kv_indptr, kv_indices, prefix_lens, qo_indptr, None, None, None, None, block_ends
+        )
 
     def _compute_base_logits(self, pred_hidden: torch.Tensor) -> torch.Tensor:
         bs, steps, h = pred_hidden.shape
@@ -611,13 +815,25 @@ class ErgoDSparkDraft(BaseOP):
         *,
         conf_thresh: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        all_greedy = bool(greedy.all().item())
+        return self._draft_tokens_with_mode(pred_hidden, anchor, temps, greedy, all_greedy=all_greedy, conf_thresh=conf_thresh)
+
+    def _draft_tokens_with_mode(
+        self,
+        pred_hidden: torch.Tensor,
+        anchor: torch.Tensor,
+        temps: torch.Tensor,
+        greedy: torch.Tensor,
+        *,
+        all_greedy: bool,
+        conf_thresh: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         bs, steps, _ = pred_hidden.shape
         dev = pred_hidden.device
         base_logits = self._compute_base_logits(pred_hidden)
         w1 = self.markov_head.w1
         w2 = self.markov_head.w2
         tokens = torch.empty((bs, steps), dtype=torch.int64, device=dev)
-        all_greedy = bool(greedy.all().item())
         support_ids = None if all_greedy else torch.empty((bs, steps, self.SAMPLE_TOP_K), dtype=torch.int64, device=dev)
         support_probs = None if all_greedy else torch.empty((bs, steps, self.SAMPLE_TOP_K), dtype=torch.float32, device=dev)
         keep_len = steps
@@ -755,11 +971,19 @@ class ErgoDSparkProposer(Proposer):
         self.hidden = dc.hidden_size
         self.block = self.k + 1
         self.adaptive_spec = os.environ.get(_ENV_SPEC_ADAPTIVE, "1").strip().lower() not in ("0", "false", "no", "off")
+        self.use_graphs = (
+            self.device.type == "cuda"
+            and os.environ.get(_ENV_DSPARK_GRAPHS, "1").strip().lower() not in ("0", "false", "no", "off")
+        )
         self.conf_thresh = float(os.environ.get(_ENV_SPEC_CONF_THRESH, "0.0"))
         self.num_slots = int(os.environ.get(_ENV_DSPARK_KV_SLOTS, str(_DEFAULT_KV_SLOTS)))
         self.kv_pool: ErgoDraftKVPool | None = None
         self.aux_buf: torch.Tensor | None = None
         self._prefill_sink: _ErgoDSparkPrefillSink | None = None
+        self._step_graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
+        self._graph_pool = None
+        self._capture_stream: torch.cuda.Stream | None = None
+        self._graph_bufs_ready = False
         w_bytes = sum(t.nbytes for t in self.draft.state_dict().values())
         logger.info_rank0(
             f"speculative decoding: Ergo DSpark draft loaded ({w_bytes / 2**30:.2f} GiB weights, "
@@ -771,6 +995,8 @@ class ErgoDSparkProposer(Proposer):
         super().attach(ctx)
         dc = self.draft_config
         mr = self.config.max_running_req
+        self._step_graphs.clear()
+        self._graph_bufs_ready = False
         self.kv_pool = ErgoDraftKVPool(
             num_layers=dc.num_layers,
             num_slots=self.num_slots,
@@ -786,6 +1012,9 @@ class ErgoDSparkProposer(Proposer):
         self.draft.build_rope(int(ctx.page_table.shape[1]) + self.block)
 
     def detach(self, *, keep_kv: bool) -> None:
+        self._step_graphs.clear()
+        self._graph_pool = None
+        self._graph_bufs_ready = False
         self.kv_pool = None
         self.aux_buf = None
         self._prefill_sink = None
@@ -851,15 +1080,180 @@ class ErgoDSparkProposer(Proposer):
         assert self.kv_pool is not None and self.aux_buf is not None
         bs = batch.size
         block = batch.rows_per_req
-        pos_cpu = batch.positions[: bs * block].detach().to("cpu").tolist()
-        emitted_cpu = emitted[:bs].detach().to("cpu").tolist()
+        pos_dev = batch.positions[: bs * block]
+        # Pack positions and emitted counts into one synchronous host copy per verify step.
+        packed = torch.cat((pos_dev.to(torch.int64), emitted[:bs].to(torch.int64))).detach().to("cpu").tolist()
+        pos_cpu = packed[: bs * block]
+        emitted_cpu = packed[bs * block :]
+        all_slots: list[torch.Tensor] = []
+        all_aux: list[torch.Tensor] = []
+        all_pos: list[torch.Tensor] = []
         for i, req in enumerate(batch.reqs):
             lo = i * block
             n_acc = min(block, max(1, int(emitted_cpu[i]) + 1))
             hi = lo + n_acc
-            pos_list = [int(p) for p in pos_cpu[lo:hi]]
+            pos_list = pos_cpu[lo:hi]
             slot_ids = self.kv_pool.ensure_slots_for_positions(req.table_idx, req.uid, pos_list, start_hint=pos_list[0])
-            self.draft.store_context(self.aux_buf[lo:hi], batch.positions[lo:hi], slot_ids, self.kv_pool)
+            all_slots.append(slot_ids)
+            all_aux.append(self.aux_buf[lo:hi])
+            all_pos.append(pos_dev[lo:hi])
+        if len(all_slots) == 1:
+            self.draft.store_context(all_aux[0], all_pos[0], all_slots[0], self.kv_pool)
+        elif all_slots:
+            self.draft.store_context(
+                torch.cat(all_aux, dim=0),
+                torch.cat(all_pos, dim=0),
+                torch.cat(all_slots, dim=0),
+                self.kv_pool,
+            )
+
+    def _ensure_graph_buffers(self) -> None:
+        if self._graph_bufs_ready:
+            return
+        assert self.kv_pool is not None
+        dev = self.device
+        mr = max(1, self.config.max_running_req)
+        c = self.draft_config
+        self._g_anchor_emb = torch.empty((mr, self.hidden), dtype=self.dtype, device=dev)
+        self._g_anchor_ids = torch.zeros((mr,), dtype=torch.int64, device=dev)
+        self._g_starts = torch.zeros((mr,), dtype=torch.int64, device=dev)
+        self._g_rows = torch.zeros((mr,), dtype=torch.int32, device=dev)
+        self._g_lo = torch.zeros((mr,), dtype=torch.int32, device=dev)
+        self._g_plen = torch.zeros((mr,), dtype=torch.int32, device=dev)
+        self._g_temps = torch.ones((mr,), dtype=torch.float32, device=dev)
+        self._g_greedy = torch.ones((mr,), dtype=torch.bool, device=dev)
+        self._g_starts_pin = torch.zeros((mr,), dtype=torch.int64, pin_memory=True)
+        self._g_starts_np = self._g_starts_pin.numpy()
+        self._g_i32_pin = torch.zeros((3, mr), dtype=torch.int32, pin_memory=True)
+        self._g_i32_np = self._g_i32_pin.numpy()
+        self._g_i32_dev = torch.zeros((3, mr), dtype=torch.int32, device=dev)
+        self._g_temps_pin = torch.ones((mr,), dtype=torch.float32, pin_memory=True)
+        self._g_temps_np = self._g_temps_pin.numpy()
+        self._g_greedy_pin = torch.ones((mr,), dtype=torch.bool, pin_memory=True)
+        self._g_greedy_np = self._g_greedy_pin.numpy()
+        self._g_kv_indptr = torch.zeros((mr + 1,), dtype=torch.int32, device=dev)
+        self._g_kv_indices = torch.zeros((mr * self.kv_pool.ring_len,), dtype=torch.int32, device=dev)
+        self._g_qo_indptr_map = {
+            blk: torch.arange(mr + 1, dtype=torch.int32, device=dev) * blk
+            for blk in range(1, min(MAX_DECODE_ROWS, self.block) + 1)
+        }
+        self._g_tokens = torch.zeros((mr, self.k), dtype=torch.int64, device=dev)
+        self._g_sup_ids = torch.zeros((mr, self.k, self.draft.SAMPLE_TOP_K), dtype=torch.int64, device=dev)
+        self._g_sup_probs = torch.zeros((mr, self.k, self.draft.SAMPLE_TOP_K), dtype=torch.float32, device=dev)
+        max_rows_x_splits = max(
+            b * min(MAX_DECODE_ROWS, self.block) * decode_kv_split_cap(b, c.num_heads, c.num_kv_heads, dev.index, KV_FORMAT_NONE)
+            for b in range(1, mr + 1)
+        )
+        # Ensure flat decode-attention scratch covers all graph shapes cleanly prior to capture (~12 MiB).
+        self.draft._ensure_decode_attn_bufs(max(mr * self.block, max_rows_x_splits), 1)
+        self._graph_bufs_ready = True
+
+    def _run_graph_body(self, bs: int, cur_k: int, all_greedy: bool) -> None:
+        assert self.kv_pool is not None
+        c = self.draft_config
+        block = cur_k + 1
+        rows_g = self._g_rows[:bs]
+        lo_g = self._g_lo[:bs]
+        plen_g = self._g_plen[:bs]
+        kv_indptr = self._g_kv_indptr[: bs + 1]
+        self.kv_pool.gather_context_and_scratch_gpu(rows_g, lo_g, plen_g, block, kv_indptr, self._g_kv_indices)
+        scratch_slots = (
+            self.kv_pool.scratch_base
+            + rows_g.to(torch.int64).unsqueeze(1) * self.kv_pool.block_size
+            + torch.arange(block, dtype=torch.int64, device=self.device).unsqueeze(0)
+        ).reshape(-1)
+        q_positions = (plen_g + block - 1).repeat_interleave(block)
+        splits = decode_kv_split_cap(bs, c.num_heads, c.num_kv_heads, self.device.index, KV_FORMAT_NONE)
+        attn_logits, attn_lse = self.draft._ensure_decode_attn_bufs(bs * block, splits)
+        hidden = self.draft._forward_block_layers(
+            self._g_anchor_emb[:bs],
+            self._g_starts[:bs],
+            self.kv_pool,
+            block,
+            kv_indptr,
+            self._g_kv_indices,
+            plen_g,
+            self._g_qo_indptr_map[block][: bs + 1],
+            scratch_slots,
+            q_positions,
+            attn_logits,
+            attn_lse,
+            None,
+        )
+        tokens, sup_ids, sup_probs = self.draft._draft_tokens_with_mode(
+            hidden[:, 1 : 1 + cur_k],
+            self._g_anchor_ids[:bs],
+            self._g_temps[:bs],
+            self._g_greedy[:bs],
+            all_greedy=all_greedy,
+            conf_thresh=0.0,
+        )
+        self._g_tokens[:bs, :cur_k].copy_(tokens)
+        if not all_greedy and sup_ids is not None and sup_probs is not None:
+            self._g_sup_ids[:bs, :cur_k].copy_(sup_ids)
+            self._g_sup_probs[:bs, :cur_k].copy_(sup_probs)
+
+    def _get_or_capture_graph(self, bs: int, cur_k: int, all_greedy: bool) -> torch.cuda.CUDAGraph:
+        key = (bs, cur_k, all_greedy)
+        graph = self._step_graphs.get(key)
+        if graph is not None:
+            return graph
+        assert self.kv_pool is not None
+        self._ensure_graph_buffers()
+        dummy_row = int(self.ctx.dummy_req.table_idx) if getattr(self, "ctx", None) is not None else self.config.max_running_req
+        self._g_rows[:bs].fill_(dummy_row)
+        self._g_starts[:bs].zero_()
+        self._g_lo[:bs].zero_()
+        self._g_plen[:bs].zero_()
+        self._g_anchor_ids[:bs].zero_()
+        self._g_anchor_emb[:bs].zero_()
+        self._g_temps[:bs].fill_(1.0)
+        self._g_greedy[:bs].fill_(all_greedy)
+        caller_stream = torch.cuda.current_stream(self.device)
+        ctx_stream = getattr(getattr(self, "ctx", None), "stream", None)
+        if ctx_stream is not None and ctx_stream.cuda_stream != 0:
+            cap_stream = ctx_stream
+        else:
+            if self._capture_stream is None:
+                self._capture_stream = torch.cuda.Stream(device=self.device)
+            cap_stream = self._capture_stream
+        if cap_stream.cuda_stream != caller_stream.cuda_stream:
+            cap_stream.wait_stream(caller_stream)
+        with torch.cuda.device(self.device), torch.cuda.stream(cap_stream):
+            # Warmup outside capture so Triton compiles kernels and static scratch stays fixed.
+            self._run_graph_body(bs, cur_k, all_greedy)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._graph_pool, stream=cap_stream):
+                self._run_graph_body(bs, cur_k, all_greedy)
+            if self._graph_pool is None:
+                self._graph_pool = graph.pool()
+        if cap_stream.cuda_stream != caller_stream.cuda_stream:
+            caller_stream.wait_stream(cap_stream)
+        self._step_graphs[key] = graph
+        return graph
+
+    def capture_graphs(self, bs_list: List[int], pool) -> None:
+        if not self.use_graphs or self.conf_thresh > 0.0 or not bs_list:
+            return
+        if self._graph_pool is None and pool is not None:
+            self._graph_pool = pool
+        mr = self.config.max_running_req
+        shapes: set[tuple[int, int]] = set()
+        for bs in bs_list:
+            if bs <= 0 or bs > mr:
+                continue
+            dummy_reqs = [self.ctx.dummy_req] * bs
+            cur_k = self.choose_step_k(dummy_reqs, self.k)
+            if cur_k + 1 <= MAX_DECODE_ROWS:
+                shapes.add((bs, cur_k))
+        stream = self.ctx.stream if getattr(self, "ctx", None) is not None else torch.cuda.current_stream(self.device)
+        with torch.cuda.device(self.device), torch.cuda.stream(stream):
+            for bs, cur_k in sorted(shapes, reverse=True):
+                self._get_or_capture_graph(bs, cur_k, True)
+                self._get_or_capture_graph(bs, cur_k, False)
+        logger.info_rank0(
+            f"speculative decoding: Ergo DSpark CUDA graphs captured on cuda:{self.device.index}: shapes={sorted(shapes)}"
+        )
 
     def propose(
         self,
@@ -872,29 +1266,69 @@ class ErgoDSparkProposer(Proposer):
         assert self.kv_pool is not None
         bs = len(reqs)
         cur_k = self.k if step_k is None else max(1, min(self.k, int(step_k)))
+        block = cur_k + 1
         rows_list = [r.table_idx for r in reqs]
         starts_cpu = [r.cached_len for r in reqs]
-        starts = torch.tensor(starts_cpu, dtype=torch.int64, device=self.device)
         greedy_list = [r.sampling_params.is_greedy for r in reqs]
-        greedy = torch.tensor(greedy_list, dtype=torch.bool, device=self.device)
-        temps = torch.tensor(
-            [1.0 if g else max(r.sampling_params.temperature, 1e-5) for r, g in zip(reqs, greedy_list)],
-            dtype=torch.float32,
-            device=self.device,
+        all_greedy = all(greedy_list)
+        temps_list = [1.0 if g else max(r.sampling_params.temperature, 1e-5) for r, g in zip(reqs, greedy_list)]
+        anchor_i64 = pending.to(torch.int64)
+
+        can_graph = (
+            self.use_graphs
+            and self.kv_pool.is_cuda
+            and block <= MAX_DECODE_ROWS
+            and not (bs == 1 and self.conf_thresh > 0.0)
+            and bs <= self.config.max_running_req
         )
+        if can_graph:
+            lo_list, plen_list = self.kv_pool.context_spans(rows_list, starts_cpu)
+            anchor_emb = self.draft._lookup_embeds(anchor_i64)
+            graph = self._get_or_capture_graph(bs, cur_k, all_greedy)
+            # Fill pinned metadata buffers with zero-sync numpy assignment -> async H2D.
+            self._g_anchor_emb[:bs].copy_(anchor_emb, non_blocking=True)
+            self._g_anchor_ids[:bs].copy_(anchor_i64, non_blocking=True)
+            self._g_starts_np[:bs] = starts_cpu
+            self._g_i32_np[0, :bs] = rows_list
+            self._g_i32_np[1, :bs] = lo_list
+            self._g_i32_np[2, :bs] = plen_list
+            self._g_starts[:bs].copy_(self._g_starts_pin[:bs], non_blocking=True)
+            self._g_i32_dev[:, :bs].copy_(self._g_i32_pin[:, :bs], non_blocking=True)
+            self._g_rows[:bs].copy_(self._g_i32_dev[0, :bs])
+            self._g_lo[:bs].copy_(self._g_i32_dev[1, :bs])
+            self._g_plen[:bs].copy_(self._g_i32_dev[2, :bs])
+            if not all_greedy:
+                self._g_temps_np[:bs] = temps_list
+                self._g_greedy_np[:bs] = greedy_list
+                self._g_temps[:bs].copy_(self._g_temps_pin[:bs], non_blocking=True)
+                self._g_greedy[:bs].copy_(self._g_greedy_pin[:bs], non_blocking=True)
+            graph.replay()
+            tokens = self._g_tokens[:bs, :cur_k].clone()
+            if all_greedy:
+                return SpecProposal(tokens)
+            return SpecProposal(
+                tokens,
+                self._g_sup_ids[:bs, :cur_k].clone(),
+                self._g_sup_probs[:bs, :cur_k].clone(),
+            )
+
+        starts = torch.tensor(starts_cpu, dtype=torch.int64, device=self.device)
+        greedy = torch.tensor(greedy_list, dtype=torch.bool, device=self.device)
+        temps = torch.tensor(temps_list, dtype=torch.float32, device=self.device)
         hidden = self.draft.forward_block(
-            pending.to(torch.int64),
+            anchor_i64,
             starts,
             rows_list,
             self.kv_pool,
-            block_size=cur_k + 1,
+            block_size=block,
             starts_cpu=starts_cpu,
         )
-        tokens, support_ids, support_probs = self.draft.draft_tokens(
-            hidden[:, 1 : 1 + cur_k],
-            pending.to(torch.int64),
+        tokens, support_ids, support_probs = self.draft._draft_tokens_with_mode(
+            hidden[:, 1:block],
+            anchor_i64,
             temps,
             greedy,
+            all_greedy=all_greedy,
             conf_thresh=(self.conf_thresh if bs == 1 else 0.0),
         )
         return SpecProposal(tokens, support_ids, support_probs) if support_probs is not None else SpecProposal(tokens)

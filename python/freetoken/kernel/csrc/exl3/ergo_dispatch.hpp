@@ -143,6 +143,7 @@ public:
         bool profile);
 
     void set_cpu_overflow(int cpu_overflow_min, int cpu_max_experts, int cpu_max_tok, int cpu_threads, int64_t cpu_moe_raw_ptr);
+    void set_remote_io_ms(double ms);
 
     int64_t static_hits() const { return static_hits_; }
     int64_t lru_hits() const { return lru_hits_; }
@@ -233,6 +234,7 @@ private:
 
         cudaEvent_t h2d_ev = nullptr;
         cudaEvent_t done_ev = nullptr;
+        cudaEvent_t h2d_back_ev = nullptr;
         cudaEvent_t prof_start_ev = nullptr;
         cudaEvent_t prof_end_ev = nullptr;
         bool events_ready = false;
@@ -274,6 +276,7 @@ private:
     double eps_;
     int primary_rank_idx_, shared_rank_idx_, static_rank_idx_;
     double probation_frac_;
+    double remote_io_ms_ = 0.14;
     int cpu_overflow_min_, cpu_max_experts_, cpu_max_tok_, cpu_threads_;
     CpuMoeRawFn cpu_moe_raw_fn_ = nullptr;
 

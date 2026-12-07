@@ -59,7 +59,9 @@ _ENV_CPU_OVERFLOW_MAX = "FREETOKEN_ERGO_CPU_OVERFLOW_MAX"
 _ENV_CPU_OVERFLOW_MAX_TOK = "FREETOKEN_ERGO_CPU_OVERFLOW_MAX_TOK"
 _ENV_CPU_THREADS = "FREETOKEN_ERGO_CPU_THREADS"
 _ENV_STATIC_PREFILL_FRAC = "FREETOKEN_ERGO_STATIC_PREFILL_FRAC"
+_ENV_STATIC_MICROBATCH = "FREETOKEN_ERGO_STATIC_MICROBATCH"
 _ENV_PREFILL_PARTIAL_BF16 = "FREETOKEN_ERGO_PREFILL_PARTIAL_BF16"
+_ENV_REMOTE_IO_MS = "FREETOKEN_ERGO_REMOTE_IO_MS"
 _ENV_PROFILE = "FREETOKEN_ERGO_PROFILE"
 
 
@@ -282,10 +284,15 @@ class MultiRankLRUTable:
         static_rank: int | None,
         lru_capacities: dict[int, int],
         rank_speeds: dict[int, float] | None = None,
+        *,
+        primary_rank: int | None = None,
+        remote_io_ms: float = 0.14,
     ) -> None:
         self.num_moe_layers = num_moe_layers
         self.num_experts = num_experts
         self.static_rank = static_rank
+        self.primary_rank = primary_rank
+        self.remote_io_ms = max(0.0, float(remote_io_ms))
         self._owner_t = torch.full((num_moe_layers, num_experts), -1, dtype=torch.int32, device="cpu")
         self._slot_t = torch.full((num_moe_layers, num_experts), -1, dtype=torch.int32, device="cpu")
         self._owner_np = self._owner_t.numpy()
@@ -448,10 +455,11 @@ class MultiRankLRUTable:
             def _rank_est_ms(rk: int) -> float:
                 inv_spd = 1.0 / max(0.25, self.speeds.get(rk, 1.0))
                 mc_next = miss_cnt[rk] + 1
+                io_ms = 0.0 if (rk == self.primary_rank or (hit_cnt[rk] + mc_next) <= 0) else self.remote_io_ms
                 hit_ms = hit_cnt[rk] * 0.055 * inv_spd
                 h2d_ms = mc_next * 0.80
                 miss_comp_ms = (0.12 + mc_next * 0.055) * inv_spd
-                sc = max(hit_ms, h2d_ms) + miss_comp_ms
+                sc = io_ms + max(hit_ms, h2d_ms) + miss_comp_ms
                 if self.capacities[rk] < 64 and self._has_large_lru:
                     sc += 2.0
                 return sc
@@ -549,6 +557,9 @@ class _ErgoRankDevice:
                 self.prefill_speed = 1.25
             self.compute_stream = torch.cuda.current_stream(self.device) if is_primary else torch.cuda.Stream(device=self.device)
             self.copy_stream = torch.cuda.Stream(device=self.device)
+            self.pre_d2h_stream = None if is_primary else torch.cuda.Stream(device=self.device)
+            self.mb_h2d_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event(), torch.cuda.Event()]
+            self.mb_comp_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event(), torch.cuda.Event()]
             self.ws = EXL3DeviceWorkspace(
                 self.device,
                 hidden_size=hidden_size,
@@ -831,9 +842,13 @@ class ErgoDualCMPCoordinator:
             else:
                 logger.warning_rank0("FREETOKEN_ERGO_CPU_OVERFLOW=1 requested, but _exl3_cpu extension is not built")
         self.static_prefill_frac = max(0.0, min(1.0, float(os.environ.get(_ENV_STATIC_PREFILL_FRAC, "0.52"))))
+        self.static_microbatch = os.environ.get(_ENV_STATIC_MICROBATCH, "0").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
         self.prefill_partial_bf16 = os.environ.get(_ENV_PREFILL_PARTIAL_BF16, "1").strip().lower() not in (
             "0", "false", "no", "off"
         )
+        self.remote_io_ms = max(0.0, float(os.environ.get(_ENV_REMOTE_IO_MS, "0.14")))
         from .layer_graph import layer_graphs_enabled
 
         self._use_layer_graphs = layer_graphs_enabled()
@@ -934,6 +949,8 @@ class ErgoDualCMPCoordinator:
             static_rank=self.static_rank_idx,
             lru_capacities=lru_caps,
             rank_speeds=speeds,
+            primary_rank=self.primary_rank_idx,
+            remote_io_ms=self.remote_io_ms,
         )
         self._upload_static_and_warm_helpers()
 
@@ -1158,6 +1175,8 @@ class ErgoDualCMPCoordinator:
                 warm_l, warm_e,
             )
         disp.finalize_init()
+        if hasattr(disp, "set_remote_io_ms"):
+            disp.set_remote_io_ms(float(self.remote_io_ms))
         self._cpp_dispatch = disp
         self.lru_table._cpp = disp
 
@@ -1654,6 +1673,25 @@ class ErgoDualCMPCoordinator:
 
         return out
 
+    def _sort_rank_prefill(
+        self,
+        dids: torch.Tensor,
+        dw: torch.Tensor,
+        counts: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int], list[int]]:
+        """Sort active routing assignments once per rank for reuse across resident + cold prefill calls."""
+        flat = dids.reshape(-1)
+        safe = torch.where((flat >= 0) & (flat < self.num_experts), flat, self.num_experts)
+        order = torch.argsort(safe, stable=True)
+        g_token_sorted = order // self.top_k
+        g_w_sorted_f32 = dw.reshape(-1).index_select(0, order).contiguous()
+        g_starts_l = [0] * self.num_experts
+        acc = 0
+        for e_i, cnt in enumerate(counts):
+            g_starts_l[e_i] = acc
+            acc += cnt
+        return g_token_sorted, g_w_sorted_f32, g_starts_l, counts
+
     def _run_prefill_batched_on_rank(
         self,
         rk: _ErgoRankDevice,
@@ -1671,6 +1709,7 @@ class ErgoDualCMPCoordinator:
         cpu_counts: list[int] | None = None,
         host_slot: int = 0,
         accumulate: bool = False,
+        global_sort: tuple[torch.Tensor, torch.Tensor, list[int], list[int]] | None = None,
     ) -> None:
         E_loc = int(expert_ptrs.shape[1])
         if E_loc == 0:
@@ -1686,6 +1725,7 @@ class ErgoDualCMPCoordinator:
         active_cnt: int | None = None
         max_m_loc: int | None = None
         local_counts: list[int] | None = None
+        has_tail = True
         if cpu_counts is not None:
             local_counts = [0] * E_loc
             for g_e, loc_i in local_map.items():
@@ -1700,21 +1740,33 @@ class ErgoDualCMPCoordinator:
                 elif shared_out is not None:
                     out_fp32.add_(shared_out)
                 return
-            active_cnt = sum(cnt for cnt, _ in active_items)
-            max_m_loc = max(cnt for cnt, _ in active_items)
-            n_act = len(active_items)
-            act_np = rk.pre_act_ring_np[host_slot]
-            act_np[:n_act] = [loc_i for _, loc_i in active_items]
-            active_experts_dev = rk.pre_act_dev[:n_act]
-            active_experts_dev.copy_(rk.pre_act_ring[host_slot, :n_act], non_blocking=True)
+            r_thresh = rk.ws.rec_thresh_for_m(M)
+            has_tail = (r_thresh <= 0) or (global_sort is None) or any(cnt < r_thresh for cnt, _ in active_items)
+            if has_tail:
+                active_cnt = sum(cnt for cnt, _ in active_items)
+                max_m_loc = max(cnt for cnt, _ in active_items)
+                n_act = len(active_items)
+                act_np = rk.pre_act_ring_np[host_slot]
+                act_np[:n_act] = [loc_i for _, loc_i in active_items]
+                active_experts_dev = rk.pre_act_dev[:n_act]
+                active_experts_dev.copy_(rk.pre_act_ring[host_slot, :n_act], non_blocking=True)
 
-        # Remap ids cleanly to local [0..E_loc-1] (unowned -> -1) using race-free pinned ring slot (zero sync)
-        lut_np = rk.pre_lut_ring_np[host_slot]
-        lut_np.fill(-1)
-        for g_e, loc_i in local_map.items():
-            lut_np[g_e] = loc_i
-        rk.pre_lut_dev.copy_(rk.pre_lut_ring[host_slot], non_blocking=True)
-        local_ids = rk.pre_lut_dev[ids_gpu]
+        if has_tail:
+            # Remap ids cleanly to local [0..E_loc-1] (unowned -> -1) using race-free pinned ring slot (zero sync)
+            lut_np = rk.pre_lut_ring_np[host_slot]
+            lut_np.fill(-1)
+            for g_e, loc_i in local_map.items():
+                lut_np[g_e] = loc_i
+            rk.pre_lut_dev.copy_(rk.pre_lut_ring[host_slot], non_blocking=True)
+            local_ids = rk.pre_lut_dev[ids_gpu]
+        else:
+            local_ids = ids_gpu
+
+        pre_sorted = (
+            (global_sort[0], global_sort[1], global_sort[2], global_sort[3], local_map)
+            if global_sort is not None
+            else None
+        )
         rk.ws.run_prefill(
             x_f16,
             local_ids,
@@ -1734,6 +1786,7 @@ class ErgoDualCMPCoordinator:
             eps=self.eps,
             local_counts=local_counts,
             accumulate=accumulate,
+            pre_sorted=pre_sorted,
         )
 
     def _stage_cold_chunk(
@@ -1774,6 +1827,7 @@ class ErgoDualCMPCoordinator:
         *,
         prestaged: int = 0,
         host_slot_base: int = 1,
+        global_sort: tuple[torch.Tensor, torch.Tensor, list[int], list[int]] | None = None,
     ) -> None:
         """Stream cold experts in double-buffered chunks into `rk.stage_slab` and accumulate in-place."""
         assert self.host_bank is not None and rk.stage_slab is not None and rk.stage_ptrs_dev is not None and rk.stage_cap > 0
@@ -1818,12 +1872,116 @@ class ErgoDualCMPCoordinator:
                 cpu_counts=cpu_counts,
                 host_slot=slot_idx,
                 accumulate=True,
+                global_sort=global_sort,
             )
             rk.stage_free_ev[buf_id].record(cstream)
             rk.stage_has_free[buf_id] = True
             if staged_idx < num_chunks:
                 self._stage_cold_chunk(rk, layer_id, cold_experts, staged_idx, staged_idx % 2)
                 staged_idx += 1
+
+    def _exec_static_microbatch_prefill(
+        self,
+        rk: _ErgoRankDevice,
+        moe_idx: int,
+        M: int,
+        res_items: list[tuple[int, int]],
+        has_sh: bool,
+        ids_cpu: torch.Tensor,
+        cstream: torch.cuda.Stream,
+        t_r0: float,
+    ) -> None:
+        """2x full-duplex PCIe H2D/compute/D2H micro-batch pipeline on static helper rank (`r0`)."""
+        assert self._pre_pin_x is not None and self._pre_pin_w is not None
+        assert rk.pre_x_bf16 is not None and rk.pre_x_f16 is not None and rk.pre_ids is not None and rk.pre_w is not None
+        assert rk.pre_out is not None and rk.pre_d2h_stream is not None
+        M0 = M // 2
+        f0 = ids_cpu[:M0].reshape(-1)
+        counts_mb0 = torch.bincount(f0[(f0 >= 0) & (f0 < self.num_experts)], minlength=self.num_experts).tolist()
+        f1 = ids_cpu[M0:M].reshape(-1)
+        counts_mb1 = torch.bincount(f1[(f1 >= 0) & (f1 < self.num_experts)], minlength=self.num_experts).tolist()
+
+        with torch.inference_mode(), torch.cuda.device(rk.device):
+            with torch.cuda.stream(cstream):
+                out_rk = rk.pre_out[:M]
+                n_res = len(res_items)
+                rk.pre_ptrs_np[:, :n_res] = rk.slot_ptrs_np[[s for _, s in res_items]].T
+                ptrs_dev = rk.pre_ptrs_dev[:, :n_res]
+                ptrs_dev.copy_(rk.pre_ptrs_pin[:, :n_res], non_blocking=True)
+                rk.pre_norm_ring_np[0, :n_res] = [e for e, _ in res_items]
+                norm_idx_dev = rk.pre_norm_idx_dev[:n_res]
+                norm_idx_dev.copy_(rk.pre_norm_ring[0, :n_res], non_blocking=True)
+                norms_loc = rk.expert_norms[moe_idx].index_select(0, norm_idx_dev)
+                local_map = {e: i for i, (e, _) in enumerate(res_items)}
+
+            with torch.cuda.stream(rk.copy_stream):
+                rk.pre_x_bf16[:M0].copy_(self._pre_pin_x[:M0], non_blocking=True)
+                rk.pre_ids[:M0].copy_(ids_cpu[:M0], non_blocking=True)
+                rk.pre_w[:M0].copy_(self._pre_pin_w[:M0], non_blocking=True)
+                rk.mb_h2d_ev[0].record(rk.copy_stream)
+
+                rk.pre_x_bf16[M0:M].copy_(self._pre_pin_x[M0:M], non_blocking=True)
+                rk.pre_ids[M0:M].copy_(ids_cpu[M0:M], non_blocking=True)
+                rk.pre_w[M0:M].copy_(self._pre_pin_w[M0:M], non_blocking=True)
+                rk.mb_h2d_ev[1].record(rk.copy_stream)
+
+            slices = ((0, M0, 0, counts_mb0), (M0, M, 1, counts_mb1))
+            for mb_idx, (lo, hi, slot_i, mb_counts) in enumerate(slices):
+                mb_len = hi - lo
+                with torch.cuda.stream(cstream):
+                    cstream.wait_event(rk.mb_h2d_ev[mb_idx])
+                    dx_b = rk.pre_x_bf16[lo:hi]
+                    dx_f = rk.pre_x_f16[lo:hi]
+                    dx_f.copy_(dx_b)
+                    dids_m = rk.pre_ids[lo:hi]
+                    dw_m = rk.pre_w[lo:hi]
+                    sh_m = rk.run_shared_bf16(moe_idx, dx_b) if has_sh else None
+                    gs_m = self._sort_rank_prefill(dids_m, dw_m, mb_counts)
+                    self._run_prefill_batched_on_rank(
+                        rk,
+                        moe_idx,
+                        mb_len,
+                        dx_b,
+                        dx_f,
+                        dids_m,
+                        dw_m,
+                        ptrs_dev,
+                        local_map,
+                        sh_m,
+                        out_rk[lo:hi],
+                        norms_loc,
+                        cpu_counts=mb_counts,
+                        host_slot=slot_i,
+                        global_sort=gs_m,
+                    )
+                    if self.prefill_partial_bf16:
+                        assert rk.pre_out_bf16 is not None
+                        rk.pre_out_bf16[lo:hi].copy_(out_rk[lo:hi])
+                    rk.mb_comp_ev[mb_idx].record(cstream)
+
+                with torch.cuda.stream(rk.pre_d2h_stream):
+                    rk.pre_d2h_stream.wait_event(rk.mb_comp_ev[mb_idx])
+                    if self.prefill_partial_bf16:
+                        assert rk.pre_out_bf16 is not None and rk.pre_pin_out_bf16 is not None
+                        rk.pre_pin_out_bf16[lo:hi].copy_(rk.pre_out_bf16[lo:hi], non_blocking=True)
+                    else:
+                        assert rk.pre_pin_out is not None
+                        rk.pre_pin_out[lo:hi].copy_(out_rk[lo:hi], non_blocking=True)
+                    if mb_idx == 1:
+                        rk.pre_done_ev.record(rk.pre_d2h_stream)
+
+            rk.pre_done_ev.synchronize()
+            if self.profile_enabled:
+                self._prof_pre_rank_ms[rk.rank_idx] = self._prof_pre_rank_ms.get(rk.rank_idx, 0.0) + (time.perf_counter() - t_r0) * 1000.0
+            assert rk.pre_h2d_back_ev is not None
+            with self._pre_red_lock, torch.cuda.device(self.primary_device), torch.cuda.stream(self.d2h_stream):
+                if self.prefill_partial_bf16:
+                    assert rk.pre_pri_part_bf16 is not None and rk.pre_pin_out_bf16 is not None
+                    rk.pre_pri_part_bf16[:M].copy_(rk.pre_pin_out_bf16[:M], non_blocking=True)
+                else:
+                    assert rk.pre_pri_part_f32 is not None and rk.pre_pin_out is not None
+                    rk.pre_pri_part_f32[:M].copy_(rk.pre_pin_out[:M], non_blocking=True)
+                rk.pre_h2d_back_ev.record(self.d2h_stream)
 
     def _exec_prefill_rank(
         self,
@@ -1844,9 +2002,13 @@ class ErgoDualCMPCoordinator:
         cstream: torch.cuda.Stream,
     ) -> None:
         layer_id = self.first_moe_layer_id + moe_idx
+        t_r0 = time.perf_counter() if self.profile_enabled else 0.0
+        if self.static_microbatch and is_helper and not cold_items and rk.stage_cap == 0 and M >= 1024 and res_items:
+            self._exec_static_microbatch_prefill(rk, moe_idx, M, res_items, has_sh, ids_cpu, cstream, t_r0)
+            return
+
         num_chunks = (len(cold_items) + rk.stage_cap - 1) // rk.stage_cap if (cold_items and rk.stage_cap > 0) else 0
         prestaged = min(2, num_chunks)
-        t_r0 = time.perf_counter() if self.profile_enabled else 0.0
 
         with torch.inference_mode(), torch.cuda.device(rk.device):
             with torch.cuda.stream(cstream):
@@ -1886,6 +2048,13 @@ class ErgoDualCMPCoordinator:
                         wait_in_ev=rk.pre_in_ev if (is_helper and ci == 0) else None,
                     )
 
+                r_thresh = rk.ws.rec_thresh_for_m(M)
+                global_sort = (
+                    self._sort_rank_prefill(dids, dw, cpu_counts)
+                    if (r_thresh > 0 and (res_items or cold_items))
+                    else None
+                )
+
                 if res_items:
                     n_res = len(res_items)
                     rk.pre_ptrs_np[:, :n_res] = rk.slot_ptrs_np[[s for _, s in res_items]].T
@@ -1910,6 +2079,7 @@ class ErgoDualCMPCoordinator:
                         norms_loc,
                         cpu_counts=cpu_counts,
                         host_slot=0,
+                        global_sort=global_sort,
                     )
                 elif sh_out is not None:
                     out_rk.copy_(sh_out)
@@ -1929,6 +2099,7 @@ class ErgoDualCMPCoordinator:
                         cpu_counts,
                         prestaged=prestaged,
                         host_slot_base=1,
+                        global_sort=global_sort,
                     )
 
                 if is_helper:
@@ -2079,7 +2250,7 @@ class ErgoDualCMPCoordinator:
             if not res_items and not cold_items and not has_sh:
                 continue
             n_chunks = (len(cold_items) + rk.stage_cap - 1) // rk.stage_cap if (cold_items and rk.stage_cap > 0) else 0
-            rk.ensure_prefill_buffers(M, host_slots=1 + n_chunks, partial_bf16=self.prefill_partial_bf16)
+            rk.ensure_prefill_buffers(M, host_slots=max(2, 1 + n_chunks), partial_bf16=self.prefill_partial_bf16)
             if not rk.is_primary:
                 helper_jobs.append((rk, res_items, cold_items, has_sh))
 
