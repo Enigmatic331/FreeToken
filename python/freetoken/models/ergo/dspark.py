@@ -615,14 +615,33 @@ class ErgoDSparkDraft(BaseOP):
         n = features.shape[0]
         for lo in range(0, n, _CTX_CHUNK_ROWS):
             hi = min(n, lo + _CTX_CHUNK_ROWS)
-            out_chunks.append(self.hidden_norm.forward(self.fc.forward(features[lo:hi])))
+            chunk = features[lo:hi]
+            if chunk.device != self._device:
+                chunk = chunk.to(device=self._device, non_blocking=True)
+            out_chunks.append(self.hidden_norm.forward(self.fc.forward(chunk)))
         return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)
 
-    def store_context(self, features: torch.Tensor, positions: torch.Tensor, slot_ids: torch.Tensor, pool: ErgoDraftKVPool) -> None:
+    def store_context(
+        self,
+        features: torch.Tensor,
+        positions: torch.Tensor,
+        slot_ids: torch.Tensor,
+        pool: ErgoDraftKVPool,
+        *,
+        preprojected: bool = False,
+    ) -> None:
         if features.shape[0] == 0:
             return
         assert self._kv_all is not None and self._cos_sin is not None
-        ctx = self.context_rows(features)
+        if preprojected:
+            out_chunks = []
+            n = features.shape[0]
+            for lo in range(0, n, _CTX_CHUNK_ROWS):
+                hi = min(n, lo + _CTX_CHUNK_ROWS)
+                out_chunks.append(self.hidden_norm.forward(features[lo:hi].to(self._dtype)))
+            ctx = out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)
+        else:
+            ctx = self.context_rows(features)
         c = self.config
         kv_size = c.num_kv_heads * c.head_dim
         layers = self.layers.op_list
@@ -876,13 +895,23 @@ class ErgoDSparkDraft(BaseOP):
 
 
 class _ErgoDSparkPrefillSink:
-    def __init__(self, taps: tuple[int, ...], rows_idx: torch.Tensor, aux: torch.Tensor, hidden: int, spans: list[tuple[int, int, int, int, int]]) -> None:
+    def __init__(
+        self,
+        taps: tuple[int, ...],
+        rows_idx: torch.Tensor,
+        aux: torch.Tensor,
+        hidden: int,
+        spans: list[tuple[int, int, int, int, int]],
+        *,
+        fc_weight: torch.Tensor | None = None,
+    ) -> None:
         self.wanted_layers = frozenset(taps)
         self.cols = {layer: j for j, layer in enumerate(taps)}
         self.rows_idx = rows_idx
         self.aux = aux
         self.hidden = hidden
         self.spans = spans  # (table_idx, uid, s, e, m)
+        self.fc_weight = fc_weight
         self.got: set[int] = set()
 
     def final_hidden(self, x: torch.Tensor) -> None:
@@ -892,7 +921,14 @@ class _ErgoDSparkPrefillSink:
         self.got.add(layer_id)
         col = self.cols[layer_id]
         kept = x.index_select(0, self.rows_idx) if residual is None else (x + residual).index_select(0, self.rows_idx)
-        self.aux[: kept.shape[0], col * self.hidden : (col + 1) * self.hidden].copy_(kept)
+        if self.fc_weight is not None:
+            w_col = self.fc_weight[:, col * self.hidden : (col + 1) * self.hidden]
+            n = kept.shape[0]
+            for lo in range(0, n, _CTX_CHUNK_ROWS):
+                hi = min(n, lo + _CTX_CHUNK_ROWS)
+                self.aux[lo:hi].add_(F.linear(kept[lo:hi], w_col))
+        else:
+            self.aux[: kept.shape[0], col * self.hidden : (col + 1) * self.hidden].copy_(kept)
 
 
 class _ErgoDSparkVerifySink:
@@ -1038,10 +1074,27 @@ class ErgoDSparkProposer(Proposer):
             idx.extend(range(off + e - s - m, off + e - s))
             spans.append((req.table_idx, req.uid, s, e, m))
             off += e - s
-        aux = torch.empty(len(idx), len(self.taps) * self.hidden, dtype=self.dtype, device=self.device)
-        self._prefill_sink = _ErgoDSparkPrefillSink(
-            self.taps, make_device_tensor(idx, torch.int64, self.device), aux, self.hidden, spans
+        cols = len(self.taps) * self.hidden
+        n_rows = len(idx)
+        fc_w = getattr(self.draft.fc, "weight", None)
+        can_stream_fc = (
+            n_rows > _CTX_CHUNK_ROWS
+            and self.device.type == "cuda"
+            and isinstance(fc_w, torch.Tensor)
+            and fc_w.device == self.device
+            and fc_w.dtype == self.dtype
+            and fc_w.shape == (self.hidden, cols)
         )
+        if can_stream_fc:
+            aux = torch.zeros(n_rows, self.hidden, dtype=torch.float32, device=self.device)
+            self._prefill_sink = _ErgoDSparkPrefillSink(
+                self.taps, make_device_tensor(idx, torch.int64, self.device), aux, self.hidden, spans, fc_weight=fc_w
+            )
+        else:
+            aux = torch.empty(n_rows, cols, dtype=self.dtype, device=self.device)
+            self._prefill_sink = _ErgoDSparkPrefillSink(
+                self.taps, make_device_tensor(idx, torch.int64, self.device), aux, self.hidden, spans
+            )
         return self._prefill_sink
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
@@ -1058,7 +1111,13 @@ class ErgoDSparkProposer(Proposer):
             pos_list = list(range(e - m, e))
             slot_ids = self.kv_pool.ensure_slots_for_positions(row, uid, pos_list, start_hint=s)
             pos_gpu = make_device_tensor(pos_list, torch.int32, self.device)
-            self.draft.store_context(sink.aux[offset : offset + m], pos_gpu, slot_ids, self.kv_pool)
+            self.draft.store_context(
+                sink.aux[offset : offset + m],
+                pos_gpu,
+                slot_ids,
+                self.kv_pool,
+                preprojected=(sink.fc_weight is not None),
+            )
             offset += m
 
     def choose_step_k(self, reqs: List[Req], max_k: int) -> int:

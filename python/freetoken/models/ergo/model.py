@@ -137,6 +137,15 @@ class ErgoDenseMLP(BaseOP):
 
     @nvtx_annotate("ErgoDenseMLP")
     def forward(self, x_bf16: torch.Tensor) -> torch.Tensor:
+        if x_bf16.shape[0] > 2048:
+            out = torch.empty_like(x_bf16)
+            for lo in range(0, x_bf16.shape[0], 2048):
+                hi = min(x_bf16.shape[0], lo + 2048)
+                h = self.up_proj.forward(x_bf16[lo:hi])
+                F.relu_(h)
+                h.mul_(h)
+                out[lo:hi] = self.down_proj.forward(h)
+            return out
         h = self.up_proj.forward(x_bf16)
         F.relu_(h)
         h.mul_(h)

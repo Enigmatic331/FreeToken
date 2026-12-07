@@ -508,6 +508,17 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--swa-num-pages-override",
+        dest="swa_num_pages_override",
+        type=int,
+        default=ServerArgs.swa_num_pages_override,
+        help=(
+            "Pin absolute SWA window pool capacity in pages rather than scaling linearly "
+            "with swa_full_tokens_ratio."
+        ),
+    )
+
+    parser.add_argument(
         "--page-size",
         type=int,
         default=ServerArgs.page_size,

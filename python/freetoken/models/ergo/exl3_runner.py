@@ -22,9 +22,9 @@ def _default_rec_thresh_for_device(device: torch.device) -> int:
         return 24
     cc = torch.cuda.get_device_capability(device)
     if cc < (8, 9):
-        return 88
+        return 80
     sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-    return 160 if sm_count >= 110 else 136
+    return 128 if sm_count >= 110 else 112
 
 
 class EXL3DeviceWorkspace:
@@ -144,6 +144,7 @@ class EXL3DeviceWorkspace:
                 if self._rec_w_buf is None:
                     self._rec_w_buf = torch.empty((B_rec * H * I,), dtype=torch.float16, device=self.device)
                 if self._rec_inter_f16 is None or self._rec_inter_cap < need_rows:
+                    self._rec_inter_f16 = None
                     self._rec_inter_f16 = torch.empty((need_rows * I,), dtype=torch.float16, device=self.device)
                     self._rec_inter_cap = need_rows
 
@@ -154,6 +155,7 @@ class EXL3DeviceWorkspace:
         e_idx_all = self._rec_e_idx_dev[:n_rec]
         e_idx_all.copy_(self._rec_e_idx_pin[slot, :n_rec], non_blocking=True)
         inv_act = 1.0 / ERGO_EXL3_ACT_SCALE
+        _REC_ROW_CHUNK = 2048
 
         idx = 0
         while idx < n_rec:
@@ -176,9 +178,11 @@ class EXL3DeviceWorkspace:
             inter_b = self._rec_inter_f16[: tot_m * I].view(tot_m, I)
             off = 0
             for i, (_loc_e, st, m_e) in enumerate(mb):
-                x_i = x_fp16.index_select(0, token_sorted[st : st + m_e])
-                h_f32 = torch.mm(x_i, W_up[i], out_dtype=torch.float32)
-                exl3.ergo_relu2_scale_to_fp16(h_f32, inter_b[off : off + m_e], inv_act)
+                for c_lo in range(0, m_e, _REC_ROW_CHUNK):
+                    c_hi = min(m_e, c_lo + _REC_ROW_CHUNK)
+                    x_i = x_fp16.index_select(0, token_sorted[st + c_lo : st + c_hi])
+                    h_f32 = torch.mm(x_i, W_up[i], out_dtype=torch.float32)
+                    exl3.ergo_relu2_scale_to_fp16(h_f32, inter_b[off + c_lo : off + c_hi], inv_act)
                 off += m_e
 
             d_tr_b = d_trellis.index_select(0, e_b)
@@ -189,16 +193,18 @@ class EXL3DeviceWorkspace:
 
             off = 0
             for i, (loc_e, st, m_e) in enumerate(mb):
-                y_f32 = torch.mm(inter_b[off : off + m_e], W_dn[i], out_dtype=torch.float32)
-                exl3.ergo_norm_weighted_scatter_add(
-                    y_f32,
-                    token_sorted[st : st + m_e],
-                    w_sorted_f32[st : st + m_e],
-                    norm_scales[loc_e],
-                    out_fp32,
-                    eps,
-                    ERGO_EXL3_ACT_SCALE,
-                )
+                for c_lo in range(0, m_e, _REC_ROW_CHUNK):
+                    c_hi = min(m_e, c_lo + _REC_ROW_CHUNK)
+                    y_f32 = torch.mm(inter_b[off + c_lo : off + c_hi], W_dn[i], out_dtype=torch.float32)
+                    exl3.ergo_norm_weighted_scatter_add(
+                        y_f32,
+                        token_sorted[st + c_lo : st + c_hi],
+                        w_sorted_f32[st + c_lo : st + c_hi],
+                        norm_scales[loc_e],
+                        out_fp32,
+                        eps,
+                        ERGO_EXL3_ACT_SCALE,
+                    )
                 off += m_e
 
     def run_coop(
@@ -448,9 +454,6 @@ class EXL3DeviceWorkspace:
         inv_order.scatter_(0, order, torch.arange(flat_expert.numel(), device=x_fp16.device, dtype=torch.int64))
         weight_sorted = w_sorted_f32.to(torch.float16).contiguous()
 
-        fused_base = expert_start[:E].contiguous()
-        safe_bin_act = safe_bin.index_select(0, order[:active_count])
-
         def _tiers_from_counts(eids: list[int], cnt_list: list[int]) -> list[tuple[int, torch.Tensor, int]]:
             t64 = [e_i for e_i in eids if cnt_list[e_i] >= 64]
             t32 = [e_i for e_i in eids if 32 <= cnt_list[e_i] < 64]
@@ -468,12 +471,29 @@ class EXL3DeviceWorkspace:
             return tiers
 
         if used_reconstruct:
-            assert counts_l is not None
+            if counts_l is None:
+                counts_l = real_counts.cpu().tolist()
+            small_base_l = [0] * E
+            small_slot_e: list[int] = []
+            acc_s = 0
+            for e_i in small_act_list:
+                c_e = counts_l[e_i]
+                if c_e > 0:
+                    small_base_l[e_i] = acc_s
+                    small_slot_e.extend([e_i] * c_e)
+                    acc_s += c_e
+            if acc_s == 0:
+                return out_fp32
+            scratch_rows = acc_s
+            fused_base = torch.tensor(small_base_l, dtype=torch.int64, device=x_fp16.device)
+            slot_expert = torch.tensor(small_slot_e, dtype=torch.int32, device=x_fp16.device)
             small_mask = (real_counts > 0) & (real_counts < r_thresh)
             slot_kind = torch.where(small_mask, 2, 0).to(torch.int64)
-            slot_expert = torch.where(small_mask[safe_bin_act], safe_bin_act, -1).contiguous()
             run_tiers = _tiers_from_counts(small_act_list, counts_l)
         else:
+            scratch_rows = active_count
+            fused_base = expert_start[:E].contiguous()
+            safe_bin_act = safe_bin.index_select(0, order[:active_count])
             slot_kind = torch.where(real_counts > 0, 2, 0).to(torch.int64)
             slot_expert = safe_bin_act.contiguous()
             if tier_specs is not None:
@@ -493,16 +513,16 @@ class EXL3DeviceWorkspace:
                 run_tiers = [(16, active_experts.contiguous(), max_m)]
 
         # Ensure output_scratch upfront so its base allocation remains fixed across tiers.
-        self.ensure_prefill(1, active_count)
+        self.ensure_prefill(1, scratch_rows)
         assert self.output_scratch is not None
-        scratch_view = self.output_scratch[:active_count]
+        scratch_view = self.output_scratch[:scratch_rows]
         z = self.zeros_ptrs[:E]
 
         for m_tile, t_act, t_max_m in run_tiers:
             t_num = int(t_act.numel())
             if t_num == 0 or t_max_m <= 0:
                 continue
-            c = self.ensure_prefill(t_max_m, active_count)
+            c = self.ensure_prefill(t_max_m, scratch_rows)
             assert (
                 self._buf_state_g is not None
                 and self._buf_state_u is not None
