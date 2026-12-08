@@ -60,6 +60,7 @@ class ServerArgs(SchedulerConfig):
     # the corresponding field, so callers can still choose a different policy per request.
     default_temperature: float | None = None
     default_top_p: float | None = None
+    default_top_k: int | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -218,6 +219,15 @@ def parse_args(
         if not math.isfinite(ratio) or not (0 < ratio <= 1):
             raise argparse.ArgumentTypeError("must be a finite number in (0, 1]")
         return ratio
+
+    def _valid_top_k(value: str) -> int:
+        try:
+            k = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be -1 (disabled) or a positive integer >= 1") from exc
+        if k != -1 and k < 1:
+            raise argparse.ArgumentTypeError("must be -1 (disabled) or a positive integer >= 1")
+        return k
 
     def _lazy_gpu_arg(value: str) -> tuple[str, ...]:
         from freetoken.gpu_select import gpu_arg
@@ -725,6 +735,16 @@ def parse_args(
         default=ServerArgs.default_top_p,
         help=(
             "Top-p used when a request omits top_p. Overrides the selected "
+            "--sampling-defaults source; an explicit request value still wins."
+        ),
+    )
+
+    parser.add_argument(
+        "--default-top-k",
+        type=_valid_top_k,
+        default=ServerArgs.default_top_k,
+        help=(
+            "Top-k used when a request omits top_k (-1 disables). Overrides the selected "
             "--sampling-defaults source; an explicit request value still wins."
         ),
     )

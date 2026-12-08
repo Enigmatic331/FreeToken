@@ -1060,6 +1060,9 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
     if config.default_top_p is not None:
         _MODEL_SAMPLING["top_p"] = config.default_top_p
         has_override = True
+    if config.default_top_k is not None:
+        _MODEL_SAMPLING["top_k"] = config.default_top_k
+        has_override = True
     # Always surface the effective default sampling (server-configured overrides,
     # model-recommended where available, else framework defaults), since unspecified
     # request fields resolve to these.
