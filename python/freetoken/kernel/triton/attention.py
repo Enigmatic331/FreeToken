@@ -1172,8 +1172,8 @@ def extend_paged_attention(
     ext_warps, ext_stages = 8, 1
     if kv_format.quantized:
         block_m, block_n = _quantized_extend_tile(head_dim, block_d, block_ends is not None)
-        if kv_format.name == "fp8_per_token_head" and head_dim <= 128 and _is_sm80_cuda(q.device.index):
-            # SM80 FP8 E4M3 emulation runs ~32% faster with 128x32 s=2 w=4 (bit-exact, 0 extra VRAM).
+        if kv_format.name in ("fp8_per_token_head", "int8_per_token_head") and head_dim <= 128 and _is_sm80_cuda(q.device.index):
+            # SM80 quantized KV (FP8 E4M3 emulation & INT8) runs 1.3-2.0x faster with 128x32 s=2 w=4 (0 extra VRAM).
             block_m, block_n, ext_warps, ext_stages = 128, 32, 4, 2
     else:
         block_m, block_n = _select_extend_tile(
