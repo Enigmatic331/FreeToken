@@ -35,7 +35,7 @@ _COS_SIN_SINGLETON: dict[tuple[str, int, int, float], torch.Tensor] = {}
 
 def _build_ergo_cos_sin_table(max_position: int, head_dim: int, base: float) -> torch.Tensor:
     """Build Ergo cos/sin table in float64 matching upstream ErgoRotaryEmbedding."""
-    max_cap = int(os.environ.get("FREETOKEN_ERGO_ROPE_MAX_POS", "262144"))
+    max_cap = int(os.environ.get("FREETOKEN_ERGO_ROPE_MAX_POS", "524352"))
     positions = min(max_position, max_cap) if max_cap > 0 else max_position
     inv_freq = 1.0 / (
         base ** (torch.arange(0, head_dim, 2, dtype=torch.int64, device="cpu").to(dtype=torch.float64) / head_dim)
