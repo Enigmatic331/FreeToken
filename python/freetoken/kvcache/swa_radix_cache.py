@@ -403,26 +403,57 @@ class SWARadixCache:
                 self._set_level(node, level - 1, drops)
         return self._evicted(kv, drops)
 
-    def trim_head_swa(self, input_ids: torch.Tensor, keep_from: int) -> torch.Tensor:
+    def trim_head_swa(
+        self,
+        input_ids: torch.Tensor,
+        keep_from: int,
+        *,
+        keep_stride: int = 0,
+        keep_window: int = 0,
+        keep_min_pos: int = 0,
+    ) -> torch.Tensor:
         """Tombstone the path strictly below ``keep_from`` in every tier (full KV stays),
         returning the full indices whose rows the caller must free. Retention companion of the
         finish-time soft pin: only the trailing window ``[keep_from, P)`` needs to stay live for
         a next-turn cut near P, so the head is reclaimed eagerly instead of lingering as LRU
-        litter. Locked (swa_ref>0), tombstoned and leaf nodes are left untouched; ``keep_from``
-        must be page-aligned."""
+        litter. When ``keep_stride > 0`` and ``keep_window > 0``, also preserves unlocked
+        ``keep_window``-wide checkpoints ending at multiples of ``keep_stride`` in
+        ``[keep_min_pos, keep_from)`` so mid-prompt edits can resume near the edit instead of
+        re-prefilling from 0. Locked (swa_ref>0), tombstoned and leaf nodes are left untouched;
+        ``keep_from`` must be page-aligned."""
         if keep_from <= 0:
             return self.empty
         self.match_prefix(input_ids[:keep_from])  # ensure a node boundary at keep_from (splits)
+        min_m = (
+            max(1, (keep_min_pos + keep_window + keep_stride - 1) // keep_stride)
+            if (keep_stride > 0 and keep_window > 0)
+            else 0
+        )
         freed: List[torch.Tensor] = []
         node, pos = self.root, 0
         while pos < keep_from:
             child = node.children.get(self.key_fn(input_ids[pos:]))
             if child is None or pos + child.length > keep_from:
                 break
+            child_end = pos + child.length
+            if keep_stride > 0 and keep_window > 0:
+                m = max(pos // keep_stride + 1, min_m)
+                c_hi = m * keep_stride
+                c_lo = c_hi - keep_window
+                if c_hi <= keep_from and c_lo < child_end:
+                    if pos < c_lo:
+                        child = child.split_at(c_lo - pos)
+                        child_end = c_lo
+                    else:
+                        if child_end > c_hi:
+                            child = child.split_at(c_hi - pos)
+                            child_end = c_hi
+                        node, pos = child, child_end
+                        continue
             if not child.swa_tombstone and child.swa_ref_count == 0 and not child.is_leaf():
                 freed.append(child.value)
                 self._set_level(child, 0)
-            node, pos = child, pos + child.length
+            node, pos = child, child_end
         return torch.cat(freed) if freed else self.empty
 
     @property

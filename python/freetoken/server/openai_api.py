@@ -25,6 +25,7 @@ from .request_logger import log_request
 from .generation import (
     BACKEND_FAILED,
     DEFAULT_MAX_OUTPUT_TOKENS,
+    KEEPALIVE,
     ContentDelta,
     GenDone,
     GenerationError,
@@ -39,9 +40,14 @@ from .generation import (
     prerender_error,
     render_messages,
     resolve_sampling,
-    timings_block,
     submit_generation,
+    timings_block,
+    with_keepalive,
 )
+
+# Emit a protocol-valid empty-delta SSE chunk after this many seconds of stream silence,
+# keeping client/proxy idle timers (e.g. 300s stream timeouts) alive during long prefills.
+KEEPALIVE_INTERVAL_S = 15.0
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
@@ -294,7 +300,10 @@ async def stream_chat_completion_chunks(
 
     tool_calls_sent = 0
     open_tool: dict[str, Any] | None = None
-    events = generate_events(uid, spec, state, source="/v1/chat/completions", usage=usage)
+    events = with_keepalive(
+        generate_events(uid, spec, state, source="/v1/chat/completions", usage=usage),
+        KEEPALIVE_INTERVAL_S,
+    )
     while True:
         try:
             ev = await events.__anext__()
@@ -307,6 +316,9 @@ async def stream_chat_completion_chunks(
                 {"error": {"message": str(exc), "type": _reply_error_type(exc.code), "code": exc.code}}
             )
             break
+        if ev is KEEPALIVE:
+            yield _sse(_chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": None}]))
+            continue
         if isinstance(ev, ReasoningDelta):
             yield emit(
                 _chat_chunk(
@@ -530,7 +542,18 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
         return _sse(chunk)
 
     finish_reason = "stop"
-    async for ack in state.wait_for_ack(uid):
+    async for ack in with_keepalive(state.wait_for_ack(uid), KEEPALIVE_INTERVAL_S):
+        if ack is KEEPALIVE:
+            yield _sse(
+                {
+                    "id": f"cmpl-{uid}",
+                    "object": "text_completion.chunk",
+                    "created": int(time.time()),
+                    "model": req.model,
+                    "choices": [{"text": "", "index": 0, "finish_reason": None, "logprobs": None}],
+                }
+            )
+            continue
         if getattr(ack, "error", None):
             code = getattr(ack, "error_code", None)
             yield _sse({"error": {"message": ack.error, "type": _reply_error_type(code), "code": code}})

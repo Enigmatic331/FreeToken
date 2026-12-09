@@ -1008,3 +1008,108 @@ def test_minimax_http_non_stream_forces_implicit_reasoning_without_request_knob(
     message = response["choices"][0]["message"]
     assert message["reasoning_content"] == "private thought"
     assert message["content"] == "visible answer"
+
+
+def test_stream_chat_completion_emits_keepalives_during_silent_prefill(monkeypatch):
+    import freetoken.server.openai_api as openai_api
+
+    class DelayedState(FakeState):
+        async def wait_for_ack(self, uid: int):
+            await asyncio.sleep(0.065)
+            for reply in self.replies:
+                yield reply
+
+    monkeypatch.setattr(openai_api, "KEEPALIVE_INTERVAL_S", 0.02)
+    t_final = _sched_timings(prompt_n=5, prompt_ms=65.0, predicted_n=2, predicted_ms=40.0)
+    state = DelayedState([
+        UserReply(
+            uid=42,
+            incremental_output="<think>ok</think>done",
+            finished=True,
+            finish_reason="stop",
+            prompt_tokens_delta=5,
+            completion_tokens_delta=2,
+            timings=t_final,
+        )
+    ], reasoning_parser="qwen3")
+    state.config.enable_timings_report = True
+    state.config.enable_cache_report = True
+    req = chat_request(
+        tools=None,
+        stream=True,
+        timings_per_token=True,
+        stream_options={"include_usage": True, "continuous_usage_stats": True},
+    )
+
+    async def collect():
+        return [chunk async for chunk in stream_chat_completion_chunks(42, req, state)]
+
+    events = parse_sse(run(collect()))
+    assert events[-1] == "[DONE]"
+    dict_events = [e for e in events if isinstance(e, dict)]
+    keepalives = [
+        e for e in dict_events
+        if e["choices"] and e["choices"][0]["delta"] == {} and e["choices"][0]["finish_reason"] is None
+    ]
+    assert len(keepalives) >= 2
+    assert all("usage" not in e and "timings" not in e for e in keepalives)
+    reasoning = "".join(
+        e["choices"][0]["delta"].get("reasoning_content", "")
+        for e in dict_events if e["choices"]
+    )
+    content = "".join(
+        e["choices"][0]["delta"].get("content", "")
+        for e in dict_events if e["choices"]
+    )
+    assert reasoning == "ok"
+    assert content == "done"
+    final = next(e for e in reversed(dict_events) if not e["choices"] and e.get("usage"))
+    assert final["usage"]["completion_tokens"] == 2
+    assert final["timings"]["predicted_n"] == 2
+
+
+def test_stream_completion_emits_keepalives_during_silent_prefill(monkeypatch):
+    import freetoken.server.openai_api as openai_api
+
+    class DelayedState(FakeState):
+        async def wait_for_ack(self, uid: int):
+            await asyncio.sleep(0.065)
+            for reply in self.replies:
+                yield reply
+
+    monkeypatch.setattr(openai_api, "KEEPALIVE_INTERVAL_S", 0.02)
+    t_final = _sched_timings(prompt_n=5, prompt_ms=65.0, predicted_n=1, predicted_ms=20.0)
+    state = DelayedState([
+        UserReply(
+            uid=42,
+            incremental_output="hello",
+            finished=True,
+            finish_reason="stop",
+            prompt_tokens_delta=5,
+            completion_tokens_delta=1,
+            timings=t_final,
+        )
+    ])
+    state.config.enable_timings_report = True
+    req = CompletionRequest(
+        model="client-model",
+        prompt="hi",
+        stream=True,
+        timings_per_token=True,
+        stream_options={"include_usage": True, "continuous_usage_stats": True},
+    )
+
+    async def collect():
+        return [chunk async for chunk in stream_completion_chunks(42, req, state)]
+
+    events = parse_sse(run(collect()))
+    assert events[-1] == "[DONE]"
+    dict_events = [e for e in events if isinstance(e, dict)]
+    keepalives = [
+        e for e in dict_events
+        if e["choices"] and e["choices"][0]["text"] == "" and e["choices"][0]["finish_reason"] is None
+    ]
+    assert len(keepalives) >= 2
+    assert all("usage" not in e and "timings" not in e for e in keepalives)
+    text = "".join(e["choices"][0].get("text", "") for e in dict_events if e["choices"])
+    assert text == "hello"

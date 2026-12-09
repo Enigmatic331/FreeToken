@@ -34,6 +34,16 @@ _SWA_RETAIN_GAP = 16
 _STATE_EVICTION_INTERVAL = 16
 
 
+def _parse_nonneg_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}")
+
+
 Spans = Tuple[Tuple[int, int], ...]
 
 
@@ -101,6 +111,14 @@ class CacheManager:
         # radix_lookahead keys position i by (t_i, t_{i+1}), so a hit also matches the token after it and a draft whose KV slot i depends on t_{i+1} (MTP) never reuses a slot written for a different next token
         assert not (radix_lookahead and self.is_swa), "the SWA radix cache keeps token keys"
         self.radix_lookahead = radix_lookahead
+        raw_stride = _parse_nonneg_int_env("FREETOKEN_SWA_CKPT_STRIDE", 0)
+        if self.is_swa and self.swa_paged and sliding_window_size and len(self.windows) == 1 and raw_stride > 0:
+            w = div_ceil(sliding_window_size, page_size) * page_size
+            stride = align_down(raw_stride, page_size)
+            self.swa_ckpt_stride = stride if stride >= 2 * w else 0
+        else:
+            self.swa_ckpt_stride = 0
+        self.swa_ckpt_max_pages = _parse_nonneg_int_env("FREETOKEN_SWA_CKPT_MAX_PAGES", 9216)
 
     # ----- capability hooks (defaults; plugged-in pools may narrow them) -----
     supports_runtime_rebuild = True
@@ -267,6 +285,84 @@ class CacheManager:
                 self._free_state_rows(req, level, (req.device_len - 1) - state_window - self.page_size, keep,
                                       min_rows=_STATE_EVICTION_INTERVAL)
 
+    def _effective_swa_ckpt_max_pages(self) -> int:
+        if self.swa_ckpt_stride <= 0 or self.swa_ckpt_max_pages <= 0:
+            return 0
+        if self.swa_pool is None:
+            return self.swa_ckpt_max_pages
+        cap = max(0, getattr(self.swa_pool, "swa_num_tokens", 0) - 1)
+        return min(self.swa_ckpt_max_pages, cap // 3) if cap > 0 else self.swa_ckpt_max_pages
+
+    def _plan_swa_extend_evict(
+        self,
+        cached_len: int,
+        swa_evicted_seqlen: int,
+        floor: int,
+        ckpt_spans: Spans,
+    ) -> tuple[int, Spans, Spans, Spans]:
+        """Compute extend-time SWA evictions and updated periodic checkpoint spans.
+
+        Returns ``(effective_new_evicted, free_spans, kept_ckpts, drop_old_ckpts)`` so
+        ``PrefillAdder`` and ``free_swa_out_of_window_extend`` compute identical slot reclaims.
+        """
+        window, ps = self.sliding_window_size, self.page_size
+        raw_new = align_down(cached_len - window - ps, ps)
+        start = max(swa_evicted_seqlen, floor)
+        if self.swa_ckpt_stride <= 0 or not self.is_swa or len(self.windows) != 1:
+            free = ((start, raw_new),) if raw_new > start else ()
+            return raw_new, free, ckpt_spans, ()
+        if raw_new <= start:
+            return raw_new, (), ckpt_spans, ()
+
+        stride = self.swa_ckpt_stride
+        w = div_ceil(window, ps) * ps
+        eff_new = raw_new
+        m_hi = raw_new // stride + 1
+        k_hi = m_hi * stride
+        k_lo = k_hi - w
+        if k_lo >= start and k_lo < raw_new < k_hi:
+            # Delay freeing the opening partial span of this anchor until raw_new passes k_hi.
+            eff_new = k_lo
+        if eff_new <= start:
+            return eff_new, (), ckpt_spans, ()
+
+        m = max(1, (start + w + stride - 1) // stride)
+        new_ckpts: list[tuple[int, int]] = []
+        while (k := m * stride) <= eff_new:
+            new_ckpts.append((k - w, k))
+            m += 1
+
+        merged = list(ckpt_spans)
+        for lo, hi in new_ckpts:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+
+        budget = self._effective_swa_ckpt_max_pages()
+        drop_old: list[tuple[int, int]] = []
+        total_kept = sum(b - a for a, b in merged)
+        while merged and total_kept > budget:
+            old = merged.pop(0)
+            drop_old.append(old)
+            total_kept -= old[1] - old[0]
+
+        free_spans = _spans_sub(((start, eff_new),), tuple(new_ckpts))
+        return eff_new, free_spans, tuple(merged), tuple(drop_old)
+
+    def swa_extend_self_reclaim(
+        self,
+        cached_len: int,
+        swa_evicted_seqlen: int,
+        floor: int,
+        ckpt_spans: Spans = (),
+    ) -> int:
+        """Exact number of SWA slots ``free_swa_out_of_window_extend`` will free before this chunk."""
+        _, free_spans, _, drop_old = self._plan_swa_extend_evict(
+            cached_len, swa_evicted_seqlen, floor, ckpt_spans
+        )
+        return sum(b - a for a, b in free_spans) + sum(b - a for a, b in drop_old)
+
     def free_swa_out_of_window_extend(self, reqs: List[Req]) -> None:
         """Prefill sibling of ``maybe_free_swa_out_of_window``: before allocating a chunk, return
         each request's now-out-of-window SWA slots so a chunked prompt's live swa stays ~one window
@@ -281,14 +377,19 @@ class CacheManager:
         sized > one window (see the swa-pool floor), so a chunk can always make forward progress."""
         if not self.swa_paged:
             return
-        window = self.sliding_window_size
         for req in reqs:
             floor = req.cache_handle.cached_len   # reused prefix -> its swa is tree-owned, not ours
-            new_evicted = align_down(req.cached_len - window - self.page_size, self.page_size)
             start = max(req.swa_evicted_seqlen, floor)
-            if new_evicted > start:
-                self._pool_free(1, self.page_table[req.table_idx, start:new_evicted])
-                req.swa_evicted_seqlen = new_evicted
+            eff_new, free_spans, kept_ckpts, drop_old = self._plan_swa_extend_evict(
+                req.cached_len, req.swa_evicted_seqlen, floor, req.swa_ckpt_spans
+            )
+            if eff_new > start:
+                for a, b in drop_old:
+                    self._pool_free(1, self.page_table[req.table_idx, a:b])
+                for a, b in free_spans:
+                    self._pool_free(1, self.page_table[req.table_idx, a:b])
+                req.swa_evicted_seqlen = eff_new
+                req.swa_ckpt_spans = kept_ckpts
             for level, state_window in enumerate(self.windows[1:], 2):
                 self._free_state_rows(req, level, req.cached_len - state_window - self.page_size)
 
@@ -537,8 +638,18 @@ class CacheManager:
         page_indices = self.page_table[req.table_idx, : req.cached_len]
 
         insert_len = align_down(req.cached_len, self.page_size)
-        # with window states, the insert takes the request's live spans per tier (see _settle_windows)
-        live = self._settle_windows(req, insert_len, old_handle.cached_len) if len(self.windows) > 1 else None
+        # with window states, the insert takes the request's live spans per tier (see _settle_windows);
+        # with periodic SWA checkpoints, carry those unlocked anchors alongside the live tail.
+        if len(self.windows) > 1:
+            live = self._settle_windows(req, insert_len, old_handle.cached_len)
+        elif req.swa_ckpt_spans and insert_len > 0:
+            tail_lo = min(req.swa_evicted_seqlen, max(0, insert_len - self.page_size))
+            tier1_live = tuple(s for s in req.swa_ckpt_spans if s[1] <= insert_len)
+            if insert_len > tail_lo:
+                tier1_live = _spans_add(tier1_live, tail_lo, insert_len)
+            live = (tier1_live,)
+        else:
+            live = None
         if not finished and self.prefix_cache.has_locked_tombstone(
                 req.input_ids[:insert_len], old_handle.cached_len, live=live):
             # insert would free our copy of a tombstone another request still locks, and the
@@ -558,6 +669,7 @@ class CacheManager:
                 req.input_ids[:insert_len], page_indices[:insert_len],
                 swa_evicted_seqlen=req.swa_evicted_seqlen,
                 update_kv_after_len=old_handle.cached_len, live=live)
+            req.swa_ckpt_spans = ()
         self.unlock(old_handle)
         self._free_swa(freed)   # idempotent: revived/out-of-window slots are already sentinel -> no-op
         self._free(freed)
@@ -584,8 +696,23 @@ class CacheManager:
                     self.page_size,
                 )
                 if keep_from > 0:
+                    w = div_ceil(self.sliding_window_size, self.page_size) * self.page_size
+                    budget = self._effective_swa_ckpt_max_pages()
+                    max_ckpts = budget // w if w > 0 else 0
+                    keep_min_pos = (
+                        max(0, align_down(keep_from, self.swa_ckpt_stride) - max_ckpts * self.swa_ckpt_stride)
+                        if (self.swa_ckpt_stride > 0 and max_ckpts > 0)
+                        else keep_from
+                    )
                     self._free_swa(
-                        self.prefix_cache.trim_head_swa(req.input_ids[:prompt_len], keep_from))
+                        self.prefix_cache.trim_head_swa(
+                            req.input_ids[:prompt_len],
+                            keep_from,
+                            keep_stride=self.swa_ckpt_stride if max_ckpts > 0 else 0,
+                            keep_window=w,
+                            keep_min_pos=keep_min_pos,
+                        )
+                    )
                 self.prefix_cache.match_prefix(req.input_ids[:prompt_len])
         else:
             # inc_lock is node-granular, and the suffix insert just made this chunk's whole

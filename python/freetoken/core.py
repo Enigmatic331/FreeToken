@@ -101,6 +101,9 @@ class Req:
     mamba_last_track_seqlen: int | None = None      # chunk-aligned committed len of the last snapshot
     mamba_restore_src: int | None = None            # on a prefix hit: tree snapshot slot to COW into the live slot (first chunk only)
     swa_evicted_seqlen: int = 0                      # SWA radix: positions < this had their swa KV freed (slid out of window) during decode
+    # SWA radix: periodic unlocked [lo, hi) anchor spans kept live below swa_evicted_seqlen
+    # during chunked prefill until the request commits them to SWARadixCache.
+    swa_ckpt_spans: tuple[tuple[int, int], ...] = ()
     # SWA window states (tier 2, ...): per tier, the [lo, hi) position spans of this request's own live rows
     state_live: tuple = ()
     decode_batch_idx: int = 0                        # SWA radix: # of decode forwards done; the proactive free_swa skips the first (overlap guard)

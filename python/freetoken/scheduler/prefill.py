@@ -146,6 +146,7 @@ class PrefillAdder:
         next_track_idx: int = 0,
         restore_src: int | None = None,
         swa_evicted_seqlen: int = 0,
+        swa_ckpt_spans: tuple[tuple[int, int], ...] = (),
         state_live: tuple = (),
     ) -> Req | None:
         remain_len = pending_req.input_len - cached_len
@@ -160,8 +161,9 @@ class PrefillAdder:
             cm = self.cache_manager
             window, ps = cm.sliding_window_size, cm.page_size
             floor = cache_handle.cached_len
-            new_evicted = align_down(cached_len - window - ps, ps)
-            self_reclaim = max(0, new_evicted - max(swa_evicted_seqlen, floor))
+            self_reclaim = cm.swa_extend_self_reclaim(
+                cached_len, swa_evicted_seqlen, floor, swa_ckpt_spans
+            )
             swa_budget = cm.swa_available_size + self_reclaim - self.reserved_swa
             # swa is charged per WHOLE page: cap the chunk so its PAGE-SPAN cost fits the budget
             # (the extend [cached_len, cached_len+chunk) pulls div_ceil(end,ps)-div_ceil(start,ps)
@@ -234,6 +236,7 @@ class PrefillAdder:
         req.mamba_next_track_idx = next_track_idx
         req.mamba_restore_src = restore_src
         req.swa_evicted_seqlen = swa_evicted_seqlen  # carry the extend-free watermark across chunks
+        req.swa_ckpt_spans = swa_ckpt_spans          # and periodic checkpoint anchors across chunks
         req.state_live = state_live  # and the window-state rows the next chunk reads
         return req
 
@@ -252,6 +255,7 @@ class PrefillAdder:
                 next_track_idx=chunked_req.mamba_next_track_idx,
                 restore_src=None,  # continuation chunk already has live state
                 swa_evicted_seqlen=chunked_req.swa_evicted_seqlen,  # extend-free watermark so far
+                swa_ckpt_spans=chunked_req.swa_ckpt_spans,
                 state_live=chunked_req.state_live,
             )
 

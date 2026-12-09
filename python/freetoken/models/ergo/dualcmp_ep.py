@@ -777,7 +777,7 @@ class _ErgoRankDevice:
             if getattr(self, "pre_act_dev", None) is None:
                 with torch.cuda.device(self.device):
                     self.pre_act_dev = torch.empty((self.num_experts,), dtype=torch.int32, device=self.device)
-            target_cap = max(rows, 8192) if rows > 256 else max(rows, 256)
+            target_cap = max(rows, 16384) if rows > 8192 else (max(rows, 8192) if rows > 256 else max(rows, 256))
             cap = max(target_cap, self._pre_cap)
             if rows > self._pre_cap:
                 self.pre_x_bf16 = None
@@ -821,11 +821,25 @@ class _ErgoRankDevice:
                         self.pre_pri_part_f32 = torch.empty((cap, self.hidden_size), dtype=torch.float32, device=self.primary_device)
 
     def run_shared_bf16(self, moe_idx: int, x_bf16: torch.Tensor) -> torch.Tensor:
-        h = F.linear(x_bf16, self.shared_up[moe_idx])
-        F.relu_(h)
-        h.mul_(h)
-        y = F.linear(h, self.shared_dn[moe_idx])
-        return F.rms_norm(y.float(), (self.hidden_size,), self.shared_norm[moe_idx], self.eps)
+        m = x_bf16.shape[0]
+        if m <= 2048:
+            h = F.linear(x_bf16, self.shared_up[moe_idx])
+            F.relu_(h)
+            h.mul_(h)
+            y = F.linear(h, self.shared_dn[moe_idx])
+            return F.rms_norm(y.float(), (self.hidden_size,), self.shared_norm[moe_idx], self.eps)
+        out = torch.empty((m, self.hidden_size), dtype=torch.float32, device=x_bf16.device)
+        up_w = self.shared_up[moe_idx]
+        dn_w = self.shared_dn[moe_idx]
+        norm_w = self.shared_norm[moe_idx]
+        for s in range(0, m, 2048):
+            e = min(s + 2048, m)
+            h = F.linear(x_bf16[s:e], up_w)
+            F.relu_(h)
+            h.mul_(h)
+            y = F.linear(h, dn_w)
+            out[s:e] = F.rms_norm(y.float(), (self.hidden_size,), norm_w, self.eps)
+        return out
 
 
 class ErgoDualCMPCoordinator:
@@ -2244,7 +2258,7 @@ class ErgoDualCMPCoordinator:
         primary_stream = torch.cuda.current_stream(self.primary_device)
         if self._pre_pin_x is None or self._pre_pin_x.shape[0] < M:
             with torch.inference_mode(False), torch.no_grad():
-                cap = max(M, 8192) if M > 256 else max(M, 256)
+                cap = max(M, 16384) if M > 8192 else (max(M, 8192) if M > 256 else max(M, 256))
                 self._pre_pin_x = None
                 self._pre_pin_ids = None
                 self._pre_pin_w = None
