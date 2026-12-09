@@ -72,4 +72,25 @@ def get_cpu_moe_raw_ptr() -> int:
     return int(_exl3_cpu.get_cpu_moe_raw_ptr())
 
 
-__all__ = ["default_cpu_threads", "get_cpu_moe_raw_ptr", "is_exl3_cpu_available", "run_exl3_cpu_overflow"]
+def bf16_sum_partials_cpu(
+    srcs: list[torch.Tensor],
+    out: torch.Tensor,
+    *,
+    num_threads: int | None = None,
+) -> torch.Tensor:
+    """Sum 1..8 contiguous CPU BF16 tensors with FP32 accumulation into `out`."""
+    if _exl3_cpu is None or not hasattr(_exl3_cpu, "bf16_sum_partials_cpu"):
+        raise RuntimeError(
+            "freetoken.kernel._exl3_cpu.bf16_sum_partials_cpu is not built; run python setup.py build_ext --inplace"
+        )
+    threads = default_cpu_threads() if num_threads is None else int(num_threads)
+    return _exl3_cpu.bf16_sum_partials_cpu(srcs, out, threads)
+
+
+__all__ = [
+    "bf16_sum_partials_cpu",
+    "default_cpu_threads",
+    "get_cpu_moe_raw_ptr",
+    "is_exl3_cpu_available",
+    "run_exl3_cpu_overflow",
+]

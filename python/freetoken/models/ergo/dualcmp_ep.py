@@ -25,6 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from freetoken.kernel.exl3_cpu import bf16_sum_partials_cpu, is_exl3_cpu_available
 from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.utils import init_logger, mem_GB
 
@@ -551,16 +552,16 @@ class _ErgoRankDevice:
         with torch.cuda.device(self.device):
             props = torch.cuda.get_device_properties(self.device)
             if (props.major, props.minor) < (8, 9):
-                self.prefill_speed = 1.65 if is_primary else 1.60
+                self.prefill_speed = 1.90 if is_primary else 1.85
             elif int(props.multi_processor_count) >= 110:
-                self.prefill_speed = 2.25
+                self.prefill_speed = 2.00
             else:
-                self.prefill_speed = 1.30
+                self.prefill_speed = 1.15
             self.compute_stream = torch.cuda.current_stream(self.device) if is_primary else torch.cuda.Stream(device=self.device)
             self.copy_stream = torch.cuda.Stream(device=self.device)
             self.pre_d2h_stream = None if is_primary else torch.cuda.Stream(device=self.device)
-            self.mb_h2d_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event(), torch.cuda.Event()]
-            self.mb_comp_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event(), torch.cuda.Event()]
+            self.mb_h2d_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event() for _ in range(4)]
+            self.mb_comp_ev: list[torch.cuda.Event] = [] if is_primary else [torch.cuda.Event() for _ in range(4)]
             self.ws = EXL3DeviceWorkspace(
                 self.device,
                 hidden_size=hidden_size,
@@ -811,12 +812,9 @@ class _ErgoRankDevice:
                     self.pre_pin_out_bf16 = alloc_pinned_tensor(self._pre_cap, self.hidden_size, dtype=torch.bfloat16)
                 elif (not partial_bf16) and self.pre_pin_out is None:
                     self.pre_pin_out = alloc_pinned_tensor(self._pre_cap, self.hidden_size, dtype=torch.float32)
-            if not self.is_primary:
+            if not self.is_primary and not partial_bf16:
                 with torch.cuda.device(self.primary_device):
-                    if partial_bf16 and (self.pre_pri_part_bf16 is None or self.pre_pri_part_bf16.shape[0] < rows):
-                        self.pre_pri_part_bf16 = None
-                        self.pre_pri_part_bf16 = torch.empty((cap, self.hidden_size), dtype=torch.bfloat16, device=self.primary_device)
-                    elif (not partial_bf16) and (self.pre_pri_part_f32 is None or self.pre_pri_part_f32.shape[0] < rows):
+                    if self.pre_pri_part_f32 is None or self.pre_pri_part_f32.shape[0] < rows:
                         self.pre_pri_part_f32 = None
                         self.pre_pri_part_f32 = torch.empty((cap, self.hidden_size), dtype=torch.float32, device=self.primary_device)
 
@@ -1021,11 +1019,19 @@ class ErgoDualCMPCoordinator:
             self._pre_pin_ids: torch.Tensor | None = None
             self._pre_pin_w: torch.Tensor | None = None
             self._pre_pri_x_f16: torch.Tensor | None = None
+            self._pre_pri_sum_bf16: torch.Tensor | None = None
+            self._pre_pin_sum_bf16: torch.Tensor | None = None
             self._pre_in_ev = torch.cuda.Event()
             self._pre_d2h_ev = torch.cuda.Event()
             self._pre_ids_ev = torch.cuda.Event()
             self._pre_x_d2h_ev = torch.cuda.Event()
             self._pre_red_done_ev = torch.cuda.Event()
+            self._pre_x_mb_ev: list[torch.cuda.Event] = [torch.cuda.Event() for _ in range(4)]
+            self._pre_red_chunk_ev: list[torch.cuda.Event] = [torch.cuda.Event() for _ in range(4)]
+            self._pre_pri_sum_free_ev = torch.cuda.Event()
+            self._pre_pri_sum_used = False
+            self._pre_pin_sum_free_ev = torch.cuda.Event()
+            self._pre_pin_sum_used = False
 
         self.profile_enabled = os.environ.get(_ENV_PROFILE, "0").strip() == "1"
         self._prof_init()
@@ -1945,15 +1951,18 @@ class ErgoDualCMPCoordinator:
         cstream: torch.cuda.Stream,
         t_r0: float,
     ) -> None:
-        """2x full-duplex PCIe H2D/compute/D2H micro-batch pipeline on static helper rank (`r0`)."""
+        """Full-duplex 2x/4x PCIe H2D/compute/D2H micro-batch pipeline on static helper rank (`r0`)."""
         assert self._pre_pin_x is not None and self._pre_pin_w is not None
         assert rk.pre_x_bf16 is not None and rk.pre_x_f16 is not None and rk.pre_ids is not None and rk.pre_w is not None
         assert rk.pre_out is not None and rk.pre_d2h_stream is not None
-        M0 = M // 2
-        f0 = ids_cpu[:M0].reshape(-1)
-        counts_mb0 = torch.bincount(f0[(f0 >= 0) & (f0 < self.num_experts)], minlength=self.num_experts).tolist()
-        f1 = ids_cpu[M0:M].reshape(-1)
-        counts_mb1 = torch.bincount(f1[(f1 >= 0) & (f1 < self.num_experts)], minlength=self.num_experts).tolist()
+        n_mb = 4 if M >= 8192 else 2
+        slices: list[tuple[int, int, int, list[int]]] = []
+        for mb_idx in range(n_mb):
+            lo = (mb_idx * M) // n_mb
+            hi = ((mb_idx + 1) * M) // n_mb
+            f_sl = ids_cpu[lo:hi].reshape(-1)
+            mb_counts = torch.bincount(f_sl[(f_sl >= 0) & (f_sl < self.num_experts)], minlength=self.num_experts).tolist()
+            slices.append((lo, hi, mb_idx, mb_counts))
 
         with torch.inference_mode(), torch.cuda.device(rk.device):
             with torch.cuda.stream(cstream):
@@ -1968,21 +1977,20 @@ class ErgoDualCMPCoordinator:
                 norms_loc = rk.expert_norms[moe_idx].index_select(0, norm_idx_dev)
                 local_map = {e: i for i, (e, _) in enumerate(res_items)}
 
-            with torch.cuda.stream(rk.copy_stream):
+            if M < 4096:
                 self._pre_x_d2h_ev.synchronize()
-                rk.pre_x_bf16[:M0].copy_(self._pre_pin_x[:M0], non_blocking=True)
-                rk.pre_ids[:M0].copy_(ids_cpu[:M0], non_blocking=True)
-                rk.pre_w[:M0].copy_(self._pre_pin_w[:M0], non_blocking=True)
-                rk.mb_h2d_ev[0].record(rk.copy_stream)
 
-                rk.pre_x_bf16[M0:M].copy_(self._pre_pin_x[M0:M], non_blocking=True)
-                rk.pre_ids[M0:M].copy_(ids_cpu[M0:M], non_blocking=True)
-                rk.pre_w[M0:M].copy_(self._pre_pin_w[M0:M], non_blocking=True)
-                rk.mb_h2d_ev[1].record(rk.copy_stream)
-
-            slices = ((0, M0, 0, counts_mb0), (M0, M, 1, counts_mb1))
             for mb_idx, (lo, hi, slot_i, mb_counts) in enumerate(slices):
                 mb_len = hi - lo
+                if M >= 4096:
+                    ev_src = self._pre_x_mb_ev[mb_idx] if n_mb == 4 else self._pre_x_mb_ev[mb_idx * 2 + 1]
+                    ev_src.synchronize()
+                with torch.cuda.stream(rk.copy_stream):
+                    rk.pre_x_bf16[lo:hi].copy_(self._pre_pin_x[lo:hi], non_blocking=True)
+                    rk.pre_ids[lo:hi].copy_(ids_cpu[lo:hi], non_blocking=True)
+                    rk.pre_w[lo:hi].copy_(self._pre_pin_w[lo:hi], non_blocking=True)
+                    rk.mb_h2d_ev[mb_idx].record(rk.copy_stream)
+
                 with torch.cuda.stream(cstream):
                     cstream.wait_event(rk.mb_h2d_ev[mb_idx])
                     dx_b = rk.pre_x_bf16[lo:hi]
@@ -2022,21 +2030,18 @@ class ErgoDualCMPCoordinator:
                     else:
                         assert rk.pre_pin_out is not None
                         rk.pre_pin_out[lo:hi].copy_(out_rk[lo:hi], non_blocking=True)
-                    if mb_idx == 1:
+                    if mb_idx == n_mb - 1:
                         rk.pre_done_ev.record(rk.pre_d2h_stream)
 
             rk.pre_done_ev.synchronize()
             if self.profile_enabled:
                 self._prof_pre_rank_ms[rk.rank_idx] = self._prof_pre_rank_ms.get(rk.rank_idx, 0.0) + (time.perf_counter() - t_r0) * 1000.0
-            assert rk.pre_h2d_back_ev is not None
-            with self._pre_red_lock, torch.cuda.device(self.primary_device), torch.cuda.stream(self.pre_h2d_stream):
-                if self.prefill_partial_bf16:
-                    assert rk.pre_pri_part_bf16 is not None and rk.pre_pin_out_bf16 is not None
-                    rk.pre_pri_part_bf16[:M].copy_(rk.pre_pin_out_bf16[:M], non_blocking=True)
-                else:
+            if not self.prefill_partial_bf16:
+                assert rk.pre_h2d_back_ev is not None
+                with self._pre_red_lock, torch.cuda.device(self.primary_device), torch.cuda.stream(self.pre_h2d_stream):
                     assert rk.pre_pri_part_f32 is not None and rk.pre_pin_out is not None
                     rk.pre_pri_part_f32[:M].copy_(rk.pre_pin_out[:M], non_blocking=True)
-                rk.pre_h2d_back_ev.record(self.pre_h2d_stream)
+                    rk.pre_h2d_back_ev.record(self.pre_h2d_stream)
 
     def _plan_unresident_prefetch(
         self,
@@ -2150,8 +2155,15 @@ class ErgoDualCMPCoordinator:
                     local_map = {e: i for i, (e, _) in enumerate(res_items)}
 
                 if is_helper:
-                    self._pre_x_d2h_ev.synchronize()
-                    dx_bf16.copy_(self._pre_pin_x[:M], non_blocking=True)
+                    if M >= 4096:
+                        for ci in range(4):
+                            lo = (ci * M) // 4
+                            hi = ((ci + 1) * M) // 4
+                            self._pre_x_mb_ev[ci].synchronize()
+                            dx_bf16[lo:hi].copy_(self._pre_pin_x[lo:hi], non_blocking=True)
+                    else:
+                        self._pre_x_d2h_ev.synchronize()
+                        dx_bf16.copy_(self._pre_pin_x[:M], non_blocking=True)
                     dx_f16.copy_(dx_bf16)
                     if prestaged > already_chunks:
                         rk.pre_in_ev.record(cstream)
@@ -2230,15 +2242,12 @@ class ErgoDualCMPCoordinator:
                     rk.pre_done_ev.synchronize()
                     if self.profile_enabled:
                         self._prof_pre_rank_ms[rk.rank_idx] = self._prof_pre_rank_ms.get(rk.rank_idx, 0.0) + (time.perf_counter() - t_r0) * 1000.0
-                    assert rk.pre_h2d_back_ev is not None
-                    with self._pre_red_lock, torch.cuda.device(self.primary_device), torch.cuda.stream(self.pre_h2d_stream):
-                        if self.prefill_partial_bf16:
-                            assert rk.pre_pri_part_bf16 is not None and rk.pre_pin_out_bf16 is not None
-                            rk.pre_pri_part_bf16[:M].copy_(rk.pre_pin_out_bf16[:M], non_blocking=True)
-                        else:
+                    if not self.prefill_partial_bf16:
+                        assert rk.pre_h2d_back_ev is not None
+                        with self._pre_red_lock, torch.cuda.device(self.primary_device), torch.cuda.stream(self.pre_h2d_stream):
                             assert rk.pre_pri_part_f32 is not None and rk.pre_pin_out is not None
                             rk.pre_pri_part_f32[:M].copy_(rk.pre_pin_out[:M], non_blocking=True)
-                        rk.pre_h2d_back_ev.record(self.pre_h2d_stream)
+                            rk.pre_h2d_back_ev.record(self.pre_h2d_stream)
                 elif self.profile_enabled:
                     cstream.synchronize()
                     self._prof_pre_rank_ms[rk.rank_idx] = self._prof_pre_rank_ms.get(rk.rank_idx, 0.0) + (time.perf_counter() - t_r0) * 1000.0
@@ -2273,7 +2282,14 @@ class ErgoDualCMPCoordinator:
             self._pre_pin_ids[:M].copy_(ids_i64, non_blocking=True)
             self._pre_pin_w[:M].copy_(weights_fp32, non_blocking=True)
             self._pre_ids_ev.record(self.d2h_stream)
-            self._pre_pin_x[:M].copy_(x_bf16, non_blocking=True)
+            if M >= 4096:
+                for ci in range(4):
+                    lo = (ci * M) // 4
+                    hi = ((ci + 1) * M) // 4
+                    self._pre_pin_x[lo:hi].copy_(x_bf16[lo:hi], non_blocking=True)
+                    self._pre_x_mb_ev[ci].record(self.d2h_stream)
+            else:
+                self._pre_pin_x[:M].copy_(x_bf16, non_blocking=True)
             self._pre_x_d2h_ev.record(self.d2h_stream)
         self._pre_ids_ev.synchronize()
 
@@ -2305,7 +2321,7 @@ class ErgoDualCMPCoordinator:
             if st_items:
                 tot_routed = sum(cpu_counts[e] for e in unique_experts)
                 eff_static_frac = (
-                    self.static_prefill_frac * ((3072.0 / M) ** 0.60)
+                    self.static_prefill_frac * ((3072.0 / M) ** 0.42)
                     if M > 3072
                     else self.static_prefill_frac
                 )
@@ -2355,7 +2371,7 @@ class ErgoDualCMPCoordinator:
                 def _est_cost(rk: _ErgoRankDevice, _cnt: int = cnt) -> tuple[float, float]:
                     r = rk.rank_idx
                     spd = max(rk.prefill_speed, 0.5)
-                    io_ms = 0.0 if rk.is_primary else (0.55 + 0.00045 * M)
+                    io_ms = 0.0 if rk.is_primary else (0.55 + 0.00090 * M)
                     pcie_ms = io_ms + (cold_cnt[r] + 1) * 0.80
                     comp_ms = io_ms + ((res_cnt[r] + cold_cnt[r] + 1) * 0.30 + (tok_load[r] + _cnt) * 0.0020) / spd
                     return (max(pcie_ms, comp_ms), (tok_load[r] + _cnt) / spd)
@@ -2463,16 +2479,79 @@ class ErgoDualCMPCoordinator:
 
         # Wait helpers and accumulate partials onto Primary compute stream in deterministic rank order
         t_red0 = time.perf_counter() if self.profile_enabled else 0.0
-        for rk, fut in helper_futs:
-            fut.result()
-            assert rk.pre_h2d_back_ev is not None
-            primary_stream.wait_event(rk.pre_h2d_back_ev)
+        if helper_futs:
+            for rk, fut in helper_futs:
+                fut.result()
             if self.prefill_partial_bf16:
-                assert rk.pre_pri_part_bf16 is not None
-                p_out.add_(rk.pre_pri_part_bf16[:M])
+                if self._pre_pri_sum_bf16 is None or self._pre_pri_sum_bf16.shape[0] < M:
+                    with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(self.primary_device):
+                        if self._pre_pri_sum_used:
+                            self._pre_pri_sum_free_ev.synchronize()
+                            self._pre_pri_sum_used = False
+                        if self._pre_pin_sum_used:
+                            self._pre_pin_sum_free_ev.synchronize()
+                            self._pre_pin_sum_used = False
+                        cap = max(M, 16384) if M > 8192 else (max(M, 8192) if M > 256 else max(M, 256))
+                        self._pre_pri_sum_bf16 = None
+                        self._pre_pin_sum_bf16 = None
+                        self._pre_pri_sum_bf16 = torch.empty((cap, self.hidden_size), dtype=torch.bfloat16, device=self.primary_device)
+                        self._pre_pin_sum_bf16 = alloc_pinned_tensor(cap, self.hidden_size, dtype=torch.bfloat16)
+                assert self._pre_pri_sum_bf16 is not None and self._pre_pin_sum_bf16 is not None
+
+                with torch.cuda.device(self.primary_device):
+                    if self._pre_pri_sum_used:
+                        self.pre_h2d_stream.wait_event(self._pre_pri_sum_free_ev)
+                    if len(helper_futs) == 1:
+                        rk_only = helper_futs[0][0]
+                        assert rk_only.pre_pin_out_bf16 is not None
+                        with torch.cuda.stream(self.pre_h2d_stream):
+                            self._pre_pri_sum_bf16[:M].copy_(rk_only.pre_pin_out_bf16[:M], non_blocking=True)
+                            self._pre_red_chunk_ev[0].record(self.pre_h2d_stream)
+                        primary_stream.wait_event(self._pre_red_chunk_ev[0])
+                        p_out.add_(self._pre_pri_sum_bf16[:M])
+                        self._pre_pri_sum_free_ev.record(primary_stream)
+                        self._pre_pri_sum_used = True
+                    elif is_exl3_cpu_available() and M >= 1024:
+                        if self._pre_pin_sum_used:
+                            self._pre_pin_sum_free_ev.synchronize()
+                        n_ch = 4 if M >= 4096 else 1
+                        src_list = [rk.pre_pin_out_bf16 for rk, _ in helper_futs]
+                        assert all(s is not None for s in src_list)
+                        for ci in range(n_ch):
+                            lo = (ci * M) // n_ch
+                            hi = ((ci + 1) * M) // n_ch
+                            bf16_sum_partials_cpu(
+                                [s[lo:hi] for s in src_list if s is not None],
+                                self._pre_pin_sum_bf16[lo:hi],
+                                num_threads=self.cpu_threads,
+                            )
+                            with torch.cuda.stream(self.pre_h2d_stream):
+                                self._pre_pri_sum_bf16[lo:hi].copy_(self._pre_pin_sum_bf16[lo:hi], non_blocking=True)
+                                self._pre_red_chunk_ev[ci].record(self.pre_h2d_stream)
+                            primary_stream.wait_event(self._pre_red_chunk_ev[ci])
+                            p_out[lo:hi].add_(self._pre_pri_sum_bf16[lo:hi])
+                        with torch.cuda.stream(self.pre_h2d_stream):
+                            self._pre_pin_sum_free_ev.record(self.pre_h2d_stream)
+                        self._pre_pin_sum_used = True
+                        self._pre_pri_sum_free_ev.record(primary_stream)
+                        self._pre_pri_sum_used = True
+                    else:
+                        for rk, _ in helper_futs:
+                            assert rk.pre_pin_out_bf16 is not None
+                            with torch.cuda.stream(self.pre_h2d_stream):
+                                if self._pre_pri_sum_used:
+                                    self.pre_h2d_stream.wait_event(self._pre_pri_sum_free_ev)
+                                self._pre_pri_sum_bf16[:M].copy_(rk.pre_pin_out_bf16[:M], non_blocking=True)
+                                self._pre_red_chunk_ev[0].record(self.pre_h2d_stream)
+                            primary_stream.wait_event(self._pre_red_chunk_ev[0])
+                            p_out.add_(self._pre_pri_sum_bf16[:M])
+                            self._pre_pri_sum_free_ev.record(primary_stream)
+                            self._pre_pri_sum_used = True
             else:
-                assert rk.pre_pri_part_f32 is not None
-                p_out.add_(rk.pre_pri_part_f32[:M])
+                for rk, _ in helper_futs:
+                    assert rk.pre_h2d_back_ev is not None and rk.pre_pri_part_f32 is not None
+                    primary_stream.wait_event(rk.pre_h2d_back_ev)
+                    p_out.add_(rk.pre_pri_part_f32[:M])
         if p_pf_items and p_rk.stage_cap > 0:
             if helper_futs:
                 with torch.cuda.device(self.primary_device), torch.cuda.stream(self.pre_h2d_stream):

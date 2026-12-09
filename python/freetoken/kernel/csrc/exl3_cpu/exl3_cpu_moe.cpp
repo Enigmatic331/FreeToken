@@ -932,7 +932,96 @@ int64_t get_cpu_moe_raw_ptr() {
     return reinterpret_cast<int64_t>(&exl3_cpu_moe_forward_raw);
 }
 
+struct Bf16SumCtx {
+    const uint16_t* srcs[8];
+    uint16_t* dst;
+    int64_t numel;
+    int n_srcs;
+};
+
+void bf16_sum_partials_worker(int tid, int nthreads, void* raw_ctx) {
+    const auto* ctx = static_cast<const Bf16SumCtx*>(raw_ctx);
+    const int64_t n = ctx->numel;
+    const int n_srcs = ctx->n_srcs;
+    int64_t start = (n * tid) / nthreads;
+    int64_t end = (n * (tid + 1)) / nthreads;
+    if (tid > 0) start &= ~7LL;
+    if (tid + 1 < nthreads) end &= ~7LL;
+    if (start >= end) return;
+
+    const __m256i v_0x7fff = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_1 = _mm256_set1_epi32(1);
+    const __m256i v_abs = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i v_inf = _mm256_set1_epi32(0x7F800000);
+    const __m256i v_qnan = _mm256_set1_epi32(0x0040);
+
+    int64_t i = start;
+    for (; i + 8 <= end; i += 8) {
+        __m128i u0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx->srcs[0] + i));
+        __m256 acc = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u0), 16));
+        for (int k = 1; k < n_srcs; ++k) {
+            __m128i uk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx->srcs[k] + i));
+            __m256 fk = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(uk), 16));
+            acc = _mm256_add_ps(acc, fk);
+        }
+        __m256i bits = _mm256_castps_si256(acc);
+        __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), v_1);
+        __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(v_0x7fff, lsb)), 16);
+        __m256i nan_mask = _mm256_cmpgt_epi32(_mm256_and_si256(bits, v_abs), v_inf);
+        __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(bits, 16), v_qnan);
+        __m256i shifted = _mm256_blendv_epi8(rounded, nan_val, nan_mask);
+        __m128i lo = _mm256_castsi256_si128(shifted);
+        __m128i hi = _mm256_extracti128_si256(shifted, 1);
+        __m128i packed = _mm_packus_epi32(lo, hi);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(ctx->dst + i), packed);
+    }
+    for (; i < end; ++i) {
+        float acc = bf16_to_fp32(ctx->srcs[0][i]);
+        for (int k = 1; k < n_srcs; ++k) {
+            acc += bf16_to_fp32(ctx->srcs[k][i]);
+        }
+        uint32_t bits;
+        std::memcpy(&bits, &acc, sizeof(bits));
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+            ctx->dst[i] = static_cast<uint16_t>((bits >> 16) | 0x0040u);
+        } else {
+            uint32_t lsb = (bits >> 16) & 1u;
+            ctx->dst[i] = static_cast<uint16_t>((bits + 0x7FFFu + lsb) >> 16);
+        }
+    }
+}
+
+at::Tensor bf16_sum_partials_cpu(
+    const std::vector<at::Tensor>& srcs,
+    at::Tensor out,
+    int64_t num_threads)
+{
+    TORCH_CHECK(!srcs.empty() && srcs.size() <= 8, "bf16_sum_partials_cpu expects 1..8 source tensors");
+    TORCH_CHECK(out.device().is_cpu() && out.dtype() == torch::kBFloat16 && out.is_contiguous());
+    const int64_t numel = out.numel();
+    Bf16SumCtx ctx{};
+    ctx.dst = reinterpret_cast<uint16_t*>(out.data_ptr());
+    ctx.numel = numel;
+    ctx.n_srcs = static_cast<int>(srcs.size());
+    for (int k = 0; k < ctx.n_srcs; ++k) {
+        TORCH_CHECK(srcs[k].device().is_cpu() && srcs[k].dtype() == torch::kBFloat16 && srcs[k].is_contiguous());
+        TORCH_CHECK(srcs[k].numel() == numel, "bf16_sum_partials_cpu source numel mismatch");
+        ctx.srcs[k] = reinterpret_cast<const uint16_t*>(srcs[k].data_ptr());
+    }
+    if (numel == 0) {
+        return out;
+    }
+    const int threads = numel < 4096 ? 1 : std::max(1, std::min(static_cast<int>(num_threads), MAX_CPU_WORKERS));
+    if (threads == 1) {
+        bf16_sum_partials_worker(0, 1, &ctx);
+    } else {
+        get_cpu_pool().run(threads, bf16_sum_partials_worker, &ctx);
+    }
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("exl3_cpu_moe_forward", &exl3_cpu_moe_forward, "Ergo EXL3 mcg CPU AVX2 MoE overflow forward");
     m.def("get_cpu_moe_raw_ptr", &get_cpu_moe_raw_ptr, "Return raw C function pointer for exl3_cpu_moe_forward_raw");
+    m.def("bf16_sum_partials_cpu", &bf16_sum_partials_cpu, "AVX2 persistent-pool BF16 partial sum with FP32 accumulation");
 }
