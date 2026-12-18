@@ -1,6 +1,10 @@
+"""GLM-5.2 / GLM-5.3 causal LM with Phase 8 indexer k_state hoist and PP2 overlap microbatching."""
+
 from __future__ import annotations
 
+import copy
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -18,9 +22,6 @@ from .moe import GlmMoeDsaSparseBlock
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
-
-# FREETOKEN_GLM_PACKED_TOP=1 keeps the GGUF's Q8_0 embedding and output head packed (ggml
-# get_rows / MMVQ) instead of expanding each 0.94 GiB matrix to a 1.77 GiB bf16 copy.
 _PACKED_TOP = os.environ.get("FREETOKEN_GLM_PACKED_TOP", "0") == "1"
 _Q8_0 = 8
 
@@ -34,8 +35,6 @@ def _top_weight(rows: int, cols: int) -> tuple[torch.Tensor, int | None]:
 
 
 class _FullEmbedding(BaseOP):
-    """Unsharded embedding for rank 0 of a pipeline (bf16, or the GGUF's packed Q8_0 rows)."""
-
     def __init__(self, num_embeddings: int, embedding_dim: int):
         self.weight, self._ggml_type = _top_weight(num_embeddings, embedding_dim)
         self._dim = embedding_dim
@@ -49,8 +48,6 @@ class _FullEmbedding(BaseOP):
 
 
 class _FullLMHead(BaseOP):
-    """Unsharded output head for the final pipeline rank (bf16, or the GGUF's packed Q8_0 rows)."""
-
     def __init__(self, num_embeddings: int, embedding_dim: int):
         self.weight, self._ggml_type = _top_weight(num_embeddings, embedding_dim)
 
@@ -66,20 +63,11 @@ class _FullLMHead(BaseOP):
 
 
 class StageGraph:
-    """Per-stage decode CUDA graphs for pipeline-parallel GLM.
-
-    The engine's graph runner drives one of three modes per decode batch size: ``warmup``
-    (eager, but the stage inputs live in persistent buffers), ``capture`` (the stage block
-    is captured into a CUDA graph; broadcasts around it stay eager) and ``replay``. A
-    captured torch-NCCL broadcast sits inside no graph, so the graph holds only this
-    stage's kernels and CPU-MoE doorbells. Outside those modes every call runs eagerly.
-    """
-
     def __init__(self) -> None:
         self.mode: str | None = None
         self.bs = 0
-        self.key: int | tuple = 0  # bs, or (bs, width) for an IDX-WIDTH R1 bucket graph
-        self._capture: tuple | None = None  # (graph, pool, stream) while capturing
+        self.key: int | tuple = 0
+        self._capture: tuple | None = None
         self._inputs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._graphs: dict[int | tuple, torch.cuda.CUDAGraph] = {}
         self._outputs: dict[int | tuple, tuple] = {}
@@ -94,7 +82,6 @@ class StageGraph:
         self.mode, self._capture = None, None
 
     def inputs(self, rows: int, hidden: int, dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """The receive buffers of a non-first stage; persistent per batch size in graph modes."""
         if self.mode is None:
             x = torch.empty(rows, hidden, dtype=dtype, device=device)
             return x, torch.empty_like(x)
@@ -124,21 +111,17 @@ class StageGraph:
         self._outputs.clear()
 
 
-# A prefill batch longer than this runs each layer in blocks of this many tokens: attention,
-# router and shared experts per block (the same row counts as chunked prefill), but one
-# staging of the routed experts per layer for the whole batch. 0 disables it.
 _PREFILL_BLOCK = int(os.environ.get("FREETOKEN_GLM_PREFILL_BLOCK", "4096"))
+_PREFILL_SHARED_OVERLAP = os.environ.get("FREETOKEN_GLM_PREFILL_SHARED_OVERLAP", "1") == "1"
 
 
 def _prefill_blocks(batch) -> list | None:
-    """(start, end, batch view) per block of a single-request DSA prefill longer than one block."""
     from freetoken.attention.dsa import DSAMetadata
 
     md = getattr(batch, "attn_metadata", None)
     t = batch.input_ids.numel() if batch.is_prefill else 0
     if _PREFILL_BLOCK <= 0 or t <= _PREFILL_BLOCK or batch.size != 1 or not isinstance(md, DSAMetadata):
         return None
-    import copy
 
     cached = int(md.kv_len_cpu[0]) - t
     blocks = []
@@ -157,38 +140,56 @@ def _prefill_blocks(batch) -> list | None:
 
 
 def _blocked_layers(layers, x: torch.Tensor, residual: torch.Tensor | None, blocks: list):
-    """Run ``layers`` over a long prefill block by block (see ``_PREFILL_BLOCK``).
-
-    Blocks run in order inside each layer, so a block's attention reads the KV that the earlier
-    blocks of the same layer just stored, exactly as consecutive prefill chunks would. The fused
-    norms update ``x`` and ``residual`` in place, so the only full-length buffers added are the
-    shared-expert output and the routed output."""
     ctx = get_global_ctx()
     first = residual is None
     if first:
-        # the first stage's residual stream starts as the embedding itself
         residual, x = x, torch.empty_like(x)
+    total_kv = int(blocks[-1][2].attn_metadata.kv_len_cpu[0])
     for layer in layers:
-        for s0, s1, view in blocks:
-            with ctx.swap_batch(view):
-                if first:
-                    xb, rb = layer.input_layernorm.forward(residual[s0:s1], None)
-                else:
-                    xb, rb = layer.input_layernorm.forward(x[s0:s1], residual[s0:s1])
-                xb = layer.self_attn.forward(xb)
-                xb, _ = layer.post_attention_layernorm.forward(xb, rb)
-            x[s0:s1] = xb
+        k_state: dict = {}
+        try:
+            for s0, s1, view in blocks:
+                view._prefill_k_state = k_state
+                view._prefill_total_kv = total_kv
+                with ctx.swap_batch(view):
+                    if first:
+                        xb, rb = layer.input_layernorm.forward(residual[s0:s1], None)
+                    else:
+                        xb, rb = layer.input_layernorm.forward(x[s0:s1], residual[s0:s1])
+                    xb = layer.self_attn.forward(xb)
+                    xb, _ = layer.post_attention_layernorm.forward(xb, rb)
+                x[s0:s1] = xb
+        finally:
+            for _, _, view in blocks:
+                view._prefill_k_state = None
+                view._prefill_total_kv = None
+            k_state.clear()
+            del k_state
         first = False
         mlp = layer.mlp
         if isinstance(mlp, GlmMoeDsaSparseBlock):
-            weights, ids, shared = [], [], torch.empty_like(x)
-            for s0, s1, _ in blocks:
-                w_b, id_b = mlp._route(x[s0:s1])
-                weights.append(w_b)
-                ids.append(id_b)
-                shared[s0:s1] = mlp.shared_experts.forward(x[s0:s1])
-            x = mlp.routed_with_shared(x, torch.cat(weights), torch.cat(ids), shared)
-            del shared
+            ep = getattr(mlp, "_expert_parallel", None)
+            if _PREFILL_SHARED_OVERLAP and ep is not None and (ep._pp2_mode or ep.ep_prefill_active(ctx.batch)):
+                weights, ids = [], []
+                for s0, s1, _ in blocks:
+                    w_b, id_b = mlp._route(x[s0:s1])
+                    weights.append(w_b)
+                    ids.append(id_b)
+
+                def _add_shared(dst_f32: torch.Tensor) -> None:
+                    for b0, b1, _ in blocks:
+                        dst_f32[b0:b1].add_(mlp.shared_experts.forward(x[b0:b1]))
+
+                x = mlp.routed_with_shared(x, torch.cat(weights), torch.cat(ids), None, shared_add_fn=_add_shared)
+            else:
+                weights, ids, shared = [], [], torch.empty_like(x)
+                for s0, s1, _ in blocks:
+                    w_b, id_b = mlp._route(x[s0:s1])
+                    weights.append(w_b)
+                    ids.append(id_b)
+                    shared[s0:s1] = mlp.shared_experts.forward(x[s0:s1])
+                x = mlp.routed_with_shared(x, torch.cat(weights), torch.cat(ids), shared)
+                del shared
         else:
             for s0, s1, _ in blocks:
                 x[s0:s1] = mlp.forward(x[s0:s1])
@@ -298,16 +299,9 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
 
     @property
     def piecewise_decode_graph(self) -> bool:
-        """Pipeline stages capture only their own block; the graph runner keeps broadcasts eager."""
         return self._plan.enabled
 
     def prepare_for_runtime(self) -> None:
-        """Post-load, pre-KV-sizing hook (engine calls it before the pool family's solve_num_pages):
-        materialize every layer's bmm-ready kv_b split and free the checkpoint-layout
-        originals, so the ~2.2 GiB repack is measured by the sizing pass instead of
-        overcommitting the KV budget on the first forward (gpt_oss precedent)."""
-        import torch
-
         for layer in self.model.layers.op_list:
             layer.self_attn.prepare_for_runtime()
             if isinstance(layer.mlp, GlmMoeDsaSparseBlock):
@@ -316,7 +310,6 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
 
         runtime = get_expert_parallel()
         if runtime is not None:
-            # a collective: every rank, after the backbone ranks loaded their host banks
             runtime.setup_ep_prefill(getattr(get_global_ctx(), "moe_offload_cache", None), self._model_path)
         torch.cuda.empty_cache()
 
@@ -341,28 +334,24 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
             raise RuntimeError("GLM expert-only rank has no expert runtime")
         rows = input_ids.numel()
         runtime.begin_expert_step(rows)
-        for layer in range(
-            runtime.first_moe_layer,
-            self._plan.num_layers,
-        ):
+        for layer in range(runtime.first_moe_layer, self._plan.num_layers):
             runtime.worker_forward(layer - runtime.first_moe_layer, rows)
         runtime.finish_expert_step(rows)
         return torch.empty(rows, 1, dtype=torch.float32, device=input_ids.device), None
 
     def _expert_forward(self, batch) -> torch.Tensor:
-        out, _ = self.stage_graph.run(
-            self._expert_block, batch.input_ids, None, None
-        )
+        from .expert_parallel import get_expert_parallel
+
+        runtime = get_expert_parallel()
+        if runtime is not None and runtime.pp2_overlap_active(batch):
+            runtime.worker_pp2_loop(batch.input_ids.numel())
+            return torch.empty(batch.size, 1, dtype=torch.float32, device=batch.input_ids.device)
+        out, _ = self.stage_graph.run(self._expert_block, batch.input_ids, None, None)
         return out[: batch.size]
 
     def _stage_block(
         self, input_ids: torch.Tensor, x: torch.Tensor | None, residual: torch.Tensor | None
     ) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        """This rank's whole local work in one forward: [embedding] + its layers + [norm, head].
-
-        Returns (hidden, residual) to broadcast, or (logits, None) on the final stage. It holds
-        no collective, so a decode step can capture it as one CUDA graph per stage while the
-        stage-boundary broadcasts stay eager."""
         m = self.model
         if self._plan.is_first:
             x, residual = m.embed_tokens.forward(input_ids), None
@@ -381,7 +370,6 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
             x, residual = self.lm_head.forward(h), None
         cache = getattr(get_global_ctx(), "moe_offload_cache", None)
         if cache is not None and cache.hybrid_async and not cache.hybrid_async_idle:
-            # join the side-stream admission copies before the next step can hit those slots
             cache.drain_async_copies()
         return x, residual
 
@@ -396,6 +384,108 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
             cache.drain_async_copies()
         return self.stage_graph.run(self._stage_block, batch.input_ids, x, residual)
 
+    def _pp2_pipeline_forward(self, batch, runtime, cache) -> torch.Tensor:
+        from freetoken.attention.dsa import DSAMetadata
+
+        ctx = get_global_ctx()
+        plan, m = self._plan, self.model
+        rows = batch.input_ids.numel()
+        dev = batch.input_ids.device
+        old_cached = int(batch.attn_metadata.kv_len_cpu[0]) - rows
+        mbs = runtime.pp2_microbatches(rows)
+        reqs_list = getattr(batch, "padded_reqs", None) or batch.reqs
+        orig_req = reqs_list[0]
+        orig_uid = int(getattr(orig_req, "uid", -1))
+
+        def make_mb_view(s0: int, s1: int):
+            mb_len = s1 - s0
+            view = copy.copy(batch)
+            view.input_ids = batch.input_ids[s0:s1]
+            view.positions = batch.positions[s0:s1]
+            view.out_loc = batch.out_loc[s0:s1]
+            view.attn_metadata = DSAMetadata(
+                is_decode=False,
+                last_indices=torch.tensor([mb_len - 1], dtype=torch.int32, device=dev),
+                qo_indptr_cpu=torch.tensor([0, mb_len], dtype=torch.int32).pin_memory(),
+                kv_len_cpu=torch.tensor([old_cached + s1], dtype=torch.int32).pin_memory(),
+            )
+            return view
+
+        if cache is not None:
+            cache.drain_async_copies()
+        runtime._begin_step_stats()
+        runtime._pp2_mode = True
+        logits = None
+        try:
+            if plan.is_first:
+                for mb_idx, (s0, s1) in enumerate(mbs):
+                    view = make_mb_view(s0, s1)
+                    runtime.ep.begin_pp2()
+                    with ctx.swap_batch(view):
+                        x, residual = m.embed_tokens.forward(view.input_ids), None
+                        blocks = _prefill_blocks(view)
+                        if blocks is None:
+                            for layer in m.layers.op_list:
+                                x, residual = layer.forward(x, residual)
+                        else:
+                            x, residual = _blocked_layers(m.layers.op_list, x, residual, blocks)
+                    runtime.ep.cleanup_pp2_mb()
+                    runtime.pp2_send_handoff(mb_idx, x, residual)
+                    del x, residual, view
+                runtime.finish_ep_prefill(cache, rows, role="backbone-pp2")
+                return torch.empty((batch.size, 1), dtype=torch.float32, device=dev)
+
+            dtype = m.layers.op_list[0].input_layernorm.weight.dtype
+            for mb_idx, (s0, s1) in enumerate(mbs):
+                mb_len = s1 - s0
+                x, residual = runtime.pp2_recv_handoff(mb_idx, mb_len, dtype, dev)
+                view = make_mb_view(s0, s1)
+                runtime.ep.begin_pp2()
+                with ctx.swap_batch(view):
+                    blocks = _prefill_blocks(view)
+                    if blocks is None:
+                        for layer in m.layers.op_list:
+                            x, residual = layer.forward(x, residual)
+                    else:
+                        x, residual = _blocked_layers(m.layers.op_list, x, residual, blocks)
+                runtime.ep.cleanup_pp2_mb()
+
+                need_head = mb_idx == 0 and old_cached < 64
+                is_last_mb = mb_idx == len(mbs) - 1
+                if need_head and not is_last_mb:
+                    proxy_head = SimpleNamespace(
+                        uid=orig_uid, cached_len=old_cached, extend_len=mb_len, table_idx=orig_req.table_idx,
+                    )
+                    view_head = copy.copy(view)
+                    view_head.reqs = [proxy_head]
+                    if hasattr(view_head, "padded_reqs") and view_head.padded_reqs is not None:
+                        view_head.padded_reqs = [proxy_head]
+                    with ctx.swap_batch(view_head):
+                        _ = m.norm.forward(x, residual)[0]
+                elif is_last_mb:
+                    proxy_last = SimpleNamespace(
+                        uid=orig_uid, cached_len=old_cached + s0, extend_len=mb_len, table_idx=orig_req.table_idx,
+                    )
+                    view_last = copy.copy(view)
+                    view_last.reqs = [proxy_last]
+                    if hasattr(view_last, "padded_reqs") and view_last.padded_reqs is not None:
+                        view_last.padded_reqs = [proxy_last]
+                    with ctx.swap_batch(view_last):
+                        h = m.norm.forward(x, residual)[0]
+                        if hidden_dump.ACTIVE and self.stage_graph.mode is None:
+                            hidden_dump.dump_prefill(h, view_last)
+                        logits = self.lm_head.forward(h)
+                        del h
+                del x, residual, view
+            runtime.finish_ep_prefill(cache, rows, role="backbone-pp2")
+            assert logits is not None
+            return logits
+        except BaseException:
+            runtime.abort_ep_prefill(cache)
+            raise
+        finally:
+            runtime._pp2_mode = False
+
     def _pipeline_forward(self, batch) -> torch.Tensor:
         from .execution import backbone_group
         from .expert_parallel import _TRACE, get_expert_parallel
@@ -403,11 +493,13 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
         plan, graph = self._plan, self.stage_graph
         rows = batch.input_ids.numel()
         runtime = get_expert_parallel()
-        # long A1 prefill: while one stage runs, the other backbone GPU stages and computes half of its dynamic experts
-        assist = runtime is not None and runtime.ep_prefill_active(batch)
         cache = getattr(get_global_ctx(), "moe_offload_cache", None)
+        if runtime is not None and runtime.pp2_overlap_active(batch):
+            return self._pp2_pipeline_forward(batch, runtime, cache)
+
+        assist = runtime is not None and runtime.ep_prefill_active(batch)
         if assist and cache is not None:
-            cache.drain_async_copies()  # the staging area is the slot cache
+            cache.drain_async_copies()
         try:
             if assist:
                 runtime.begin_ep_prefill(rows)
@@ -418,9 +510,6 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
             else:
                 dtype = self.model.layers.op_list[0].input_layernorm.weight.dtype
                 x, residual = graph.inputs(rows, self.model._hidden_size, dtype, batch.input_ids.device)
-            # Expert-only ranks are not members of the backbone handoff group; they
-            # proceed directly from the final layer of one expert group to the first
-            # layer of the next.
             group = backbone_group() if plan.expert_ranks else None
             last = len(plan.backbone_ranks) - 1
             for stage, src in enumerate(plan.backbone_ranks):
@@ -446,7 +535,6 @@ class GlmMoeDsaForCausalLM(BaseLLMModel):
                 runtime.finish_ep_prefill(cache, rows)
         except BaseException:
             if assist:
-                # the slot cache is the staging area: never leave it holding half-staged rows
                 runtime.abort_ep_prefill(cache)
             raise
         if plan.is_last:

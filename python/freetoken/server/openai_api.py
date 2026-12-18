@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -24,6 +25,7 @@ from .function_call_parser import ToolCallItem
 from .request_logger import log_request
 from .generation import (
     DEFAULT_MAX_OUTPUT_TOKENS,  # noqa: F401 -- re-exported for callers and tests
+    KEEPALIVE,
     ContentDelta,
     GenDone,
     GenerationError,
@@ -39,7 +41,12 @@ from .generation import (
     render_messages,
     resolve_sampling,
     submit_generation,
+    with_keepalive,
 )
+
+# Emit a protocol-valid empty-delta SSE chunk after this many seconds of stream silence,
+# keeping client/proxy idle timers (e.g. 300s stream timeouts) alive during long prefills.
+KEEPALIVE_INTERVAL_S = float(os.environ.get("FREETOKEN_OPENAI_SSE_KEEPALIVE_S", "15.0"))
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
@@ -261,6 +268,8 @@ async def stream_chat_completion_chunks(
     tool_calls_sent = 0
     open_tool: dict[str, Any] | None = None
     events = generate_events(uid, spec, state, source="/v1/chat/completions")
+    if KEEPALIVE_INTERVAL_S > 0:
+        events = with_keepalive(events, KEEPALIVE_INTERVAL_S)
     while True:
         try:
             ev = await events.__anext__()
@@ -273,6 +282,9 @@ async def stream_chat_completion_chunks(
                 {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}}
             )
             break
+        if ev is KEEPALIVE:
+            yield _sse(_chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": None}]))
+            continue
         if isinstance(ev, ReasoningDelta):
             yield _sse(
                 _chat_chunk(
@@ -461,7 +473,21 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
     completion_tokens = 0
     cached_tokens = 0
     finish_reason = "stop"
-    async for ack in state.wait_for_ack(uid):
+    acks = state.wait_for_ack(uid)
+    if KEEPALIVE_INTERVAL_S > 0:
+        acks = with_keepalive(acks, KEEPALIVE_INTERVAL_S)
+    async for ack in acks:
+        if ack is KEEPALIVE:
+            yield _sse(
+                {
+                    "id": f"cmpl-{uid}",
+                    "object": "text_completion.chunk",
+                    "created": int(time.time()),
+                    "model": req.model,
+                    "choices": [{"text": "", "index": 0, "finish_reason": None, "logprobs": None}],
+                }
+            )
+            continue
         if getattr(ack, "error", None):
             yield _sse({"error": {"message": ack.error, "type": "invalid_request_error", "code": None}})
             yield b"data: [DONE]\n\n"

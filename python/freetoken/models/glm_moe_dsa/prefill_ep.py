@@ -1,25 +1,4 @@
-"""A1 expert-parallel long prefill on the two backbone 5090s.
-
-At 256K the backbone's slot cache cannot stage a whole layer, and one PCIe link per stage is the PP4 prefill floor. Here
-a stage MoE layer's routed experts that no expert rank holds statically are split in two contiguous halves (by expert id,
-from the routes, so both ranks derive the same split): the stage's own GPU stages and computes half 0, the other
-backbone GPU (idle while this stage runs) stages half 1 from the shared memfd host banks over its own link and computes
-it. The stage's slot-cache memory is the staging area (decode slots are dead during prefill); ``cleanup`` zeroes what a
-step dirtied and resets the cache, because CLAMP decode reads slot 0 at weight 0.
-
-With ``FREETOKEN_GLM_EP_PREFETCH_ROWS`` set, sufficiently large steps split all
-non-static experts in advance.  Each backbone rank stages its half one layer
-ahead on a side stream into alternating halves of its staging area, or, when two
-halves do not fit, into the whole area as soon as the previous layer's GEMMs end.
-``FREETOKEN_GLM_EP_PREFETCH_WAVES=W`` (W > 1) stages each layer's half as W sub-waves through a ring of two regions
-instead: a sub-wave is staged as soon as the GEMMs two sub-waves earlier end, so staging overlaps the previous
-sub-wave's GEMMs. Only owned-route GEMMs make the extra waves free.
-
-``FREETOKEN_GLM_EP_PEER_COPY`` picks how a backbone reads the other backbone's pageable memfd banks:
-``relay`` (default) queues them on a background thread through a multi-threaded memmove into a bounded pinned relay
-and chunked H2D; ``serial`` is the single-threaded relay on the forward thread; ``pageable`` issues driver-staged
-cudaMemcpyAsync straight from the mapping on the background thread; ``pin`` cudaHostRegisters every peer bank at load.
-"""
+"""A1 expert-parallel long prefill + Phase 8 PP2 single-owner overlap dynamic prefill."""
 
 from __future__ import annotations
 
@@ -37,14 +16,10 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
-# token rows per expert GEMM block: bounds the [rows, k, 2I] and [rows, k, H] intermediates
 _GEMM_ROWS = int(os.environ.get("FREETOKEN_GLM_EP_PREFILL_GEMM_ROWS", "1024"))
 _PREFETCH_ROWS = int(os.environ.get("FREETOKEN_GLM_EP_PREFETCH_ROWS", "0"))
 _PREFETCH_WAVES = int(os.environ.get("FREETOKEN_GLM_EP_PREFETCH_WAVES", "1"))
-# FREETOKEN_GLM_EP_PREFETCH_AFTER_REDUCE_ROWS=<rows>: in steps of at least <rows>, a layer's sub-waves queue the next
-# layer's staging only after its helper reduce (``release_prefetch``). The reduce's P2P bytes and the in-place partial
-# combine then have the GPU's one inbound link to themselves instead of sharing it with staging (about 7 GB/s and
-# 16 GB/s instead of 25); the next layer's staging overlaps its attention, so only long steps gain. 0 = off.
+_PP2_WAVES = max(1, int(os.environ.get("FREETOKEN_GLM_EP_PP2_WAVES", "2")))
 _DEFER_ROWS = int(os.environ.get("FREETOKEN_GLM_EP_PREFETCH_AFTER_REDUCE_ROWS", "0"))
 if _PREFETCH_WAVES < 1:
     raise ValueError(f"FREETOKEN_GLM_EP_PREFETCH_WAVES={_PREFETCH_WAVES}: expected at least 1")
@@ -52,35 +27,46 @@ _REGION_ALIGN = 256
 PEER_COPY_MODES = ("relay", "serial", "pageable", "pin")
 _PEER_COPY = os.environ.get("FREETOKEN_GLM_EP_PEER_COPY", "relay")
 _RELAY_THREADS = int(os.environ.get("FREETOKEN_GLM_EP_RELAY_THREADS", "8"))
-# bytes memmoved into the relay before their H2D is queued, so the CPU copy and the DMA overlap
 _RELAY_CHUNK = int(os.environ.get("FREETOKEN_GLM_EP_RELAY_CHUNK_MB", "256")) << 20
-# Compute-weighted dynamic expert split: fraction assigned to rank 0 (e.g. 0.62 for 4090 vs 4080S)
 _RANK0_SHARE = float(os.environ.get("FREETOKEN_GLM_EP_RANK0_SHARE", "0.5"))
 if not 0.05 <= _RANK0_SHARE <= 0.95:
     raise ValueError(f"FREETOKEN_GLM_EP_RANK0_SHARE={_RANK0_SHARE}: expected 0.05..0.95")
 
+_R3_DYN_RANK = int(os.environ.get("FREETOKEN_GLM_EP_R3_DYN_RANK", "-1"))
+_R3_SHARE = float(os.environ.get("FREETOKEN_GLM_EP_R3_SHARE", "0.0"))
+_STAGE0_SHARES_RAW = os.environ.get("FREETOKEN_GLM_EP_STAGE0_SHARES", "")
+_STAGE1_SHARES_RAW = os.environ.get("FREETOKEN_GLM_EP_STAGE1_SHARES", "")
+_R3_WAVES = max(1, int(os.environ.get("FREETOKEN_GLM_EP_R3_WAVES", "2")))
+_R3_PEER_COPY = os.environ.get("FREETOKEN_GLM_EP_R3_PEER_COPY", "pageable")
+if _R3_PEER_COPY not in PEER_COPY_MODES:
+    raise ValueError(f"FREETOKEN_GLM_EP_R3_PEER_COPY={_R3_PEER_COPY!r}: expected one of {PEER_COPY_MODES}")
+_R3_RELAY_THREADS = int(os.environ.get("FREETOKEN_GLM_EP_R3_RELAY_THREADS", str(_RELAY_THREADS)))
+_R3_RELAY_CHUNK = int(os.environ.get("FREETOKEN_GLM_EP_R3_RELAY_CHUNK_MB", "128")) << 20
+
+
+def parse_rank_shares(raw: str) -> tuple[float, float, float] | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    parts = [float(x.strip()) for x in s.split(",")]
+    if len(parts) != 3 or any(p < 0.0 for p in parts) or sum(parts) <= 0.0:
+        raise ValueError(f"Invalid 3-way rank shares {raw!r}: expected 3 non-negative floats summing > 0")
+    tot = sum(parts)
+    return (parts[0] / tot, parts[1] / tot, parts[2] / tot)
+
 
 @dataclass
 class LayerSource:
-    """One MoE layer's host experts in their packed ggml rows: gate rows then up rows, and down rows."""
-
-    gate_up: torch.Tensor  # [E, 2I, row_bytes] uint8
-    down: torch.Tensor  # [E, H, row_bytes] uint8
+    gate_up: torch.Tensor
+    down: torch.Tensor
     gate_up_type: int
     down_type: int
-    gate_up_tail: int  # bytes past the last row that MMQ reads
+    gate_up_tail: int
     down_tail: int
-    # Local banks are cudaHostRegister'd and can copy straight to the GPU.  A
-    # peer bank is a shared, pageable memfd mapping and is relayed through a
-    # bounded pinned buffer; pinning every peer layer makes cudaHostRegister
-    # startup grow pathologically with the cumulative number of 4K pages.
     direct: bool = True
 
 
 def split_dynamic(routed: torch.Tensor, static_owner: torch.Tensor, part: int, part0_frac: float = 0.5) -> torch.Tensor:
-    """Ascending ids of the experts of one layer that ``part`` (0 = stage GPU, 1 = helper) stages.
-
-    ``routed`` is a bool [E] mask of experts this batch routes to, ``static_owner`` the layer's [E] static owner table."""
     dyn = (routed & (static_owner < 0)).nonzero().flatten()
     if part0_frac == 0.5:
         half = (dyn.numel() + 1) // 2
@@ -89,8 +75,30 @@ def split_dynamic(routed: torch.Tensor, static_owner: torch.Tensor, part: int, p
     return dyn[:half] if part == 0 else dyn[half:]
 
 
+def split_dynamic_3way(
+    routed: torch.Tensor,
+    static_owner: torch.Tensor,
+    part: int,
+    fracs: tuple[float, float, float],
+) -> torch.Tensor:
+    dyn = (routed & (static_owner < 0)).nonzero().flatten()
+    n = dyn.numel()
+    f0, _, f2 = fracs
+    if f2 <= 0.0:
+        if part in (0, 1):
+            return split_dynamic(routed, static_owner, part, part0_frac=f0)
+        return dyn[:0]
+    c0 = max(0, min(n, int(round(n * f0))))
+    c2 = max(0, min(n - c0, int(round(n * f2))))
+    c1 = n - c0 - c2
+    if part == 0:
+        return dyn[:c0]
+    if part == 1:
+        return dyn[c0 : c0 + c1]
+    return dyn[c0 + c1 :]
+
+
 def split_waves(ids: list[int], waves: int) -> list[list[int]]:
-    """``ids`` in ``waves`` contiguous, ascending sub-waves whose sizes differ by at most one (larger first)."""
     base, extra = divmod(len(ids), waves)
     out, start = [], 0
     for w in range(waves):
@@ -101,7 +109,6 @@ def split_waves(ids: list[int], waves: int) -> list[list[int]]:
 
 
 def runs(ids: list[int]) -> list[tuple[int, int]]:
-    """Maximal [start, stop) runs of consecutive ids (one host->device copy each)."""
     out: list[tuple[int, int]] = []
     for e in ids:
         if out and out[-1][1] == e:
@@ -114,8 +121,6 @@ def runs(ids: list[int]) -> list[tuple[int, int]]:
 def relay_chunks(
     segments: list[tuple[int, int, int]], grain: int, chunk: int
 ) -> list[list[tuple[int, int, int]]]:
-    """Split ``(offset, src_addr, nbytes)`` segments, ascending and contiguous in offset, into pieces of at most
-    ``grain`` bytes, grouped into consecutive chunks of at least ``chunk`` bytes (the last may be smaller)."""
     groups: list[list[tuple[int, int, int]]] = []
     group: list[tuple[int, int, int]] = []
     size = 0
@@ -141,47 +146,79 @@ class EpPrefill:
         num_experts: int,
         device: torch.device,
         part0_fracs: list[float] | None = None,
+        shares_3way: list[tuple[float, float, float]] | None = None,
+        waves: int | None = None,
+        active_parts: tuple[int, ...] = (0, 1),
+        relay_threads: int | None = None,
+        relay_chunk_bytes: int | None = None,
+        peer_copy: str | None = None,
+        pp2_owner: torch.Tensor | None = None,
     ) -> None:
         self.sources = sources
-        self.owner = static_owner  # [L, E] int32 on device
-        self.stage_gate_up, self.stage_down = staging  # flat uint8 device buffers
+        self.owner = static_owner
+        self._pp2_owner = static_owner if pp2_owner is None else pp2_owner
+        self.stage_gate_up, self.stage_down = staging
         self.num_experts = num_experts
         self.device = device
         self._part0_fracs = list(part0_fracs) if part0_fracs is not None else [0.5] * int(self.owner.shape[0])
         if len(self._part0_fracs) != int(self.owner.shape[0]):
             raise ValueError(f"part0_fracs length {len(self._part0_fracs)} != {int(self.owner.shape[0])}")
-        self.dirty = [0, 0]  # bytes written from the start of each staging buffer since the last cleanup
+        self._shares_3way = list(shares_3way) if shares_3way is not None else None
+        if self._shares_3way is not None and len(self._shares_3way) != int(self.owner.shape[0]):
+            raise ValueError(f"shares_3way length {len(self._shares_3way)} != {int(self.owner.shape[0])}")
+        self._waves_cfg = max(1, int(waves)) if waves is not None else _PREFETCH_WAVES
+        self._active_parts = tuple(active_parts)
+        self._relay_threads = _RELAY_THREADS if relay_threads is None else max(1, int(relay_threads))
+        self._relay_chunk = _RELAY_CHUNK if relay_chunk_bytes is None else max(1 << 20, int(relay_chunk_bytes))
+        self._use_3way = False
+        self.dirty = [0, 0]
         self.staged_experts = 0
         self.staged_bytes = 0
-        self.gemm_routes = 0  # routes the expert GEMMs computed, filler rows included
+        self.gemm_routes = 0
         self.prefetch = False
         self.prefetching = False
         self._parts: list[int] = []
-        # per layer and part: the sub-waves of the half, and each sub-wave's expert -> staged row map
-        self._units: list[tuple[list[list[int]], list[list[int]]]] = []
-        self._unit_rows: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
-        self._regions: tuple[tuple[int, ...], tuple[int, ...]] | None = None  # (gate, down) start of each region
-        self._depth = 0  # staging regions = how many sub-waves ahead a prefetch runs
-        self._waves = 1  # sub-waves per layer; prefetch unit u is sub-wave u % waves of layer u // waves
+        self._units_2way: list = []
+        self._unit_rows_2way: list = []
+        self._units_3way: list | None = None
+        self._unit_rows_3way: list | None = None
+        self._units: list = []
+        self._unit_rows: list = []
+        self._regions: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._depth = 0
+        self._waves = 1
         self._stream = None
         self._ready: list = []
         self._free: list = []
         self._bounce: tuple[torch.Tensor, torch.Tensor] | None = None
         self._bounce_region = (0, 0)
-        if _PEER_COPY not in PEER_COPY_MODES:
-            raise ValueError(f"FREETOKEN_GLM_EP_PEER_COPY={_PEER_COPY!r}: expected one of {PEER_COPY_MODES}")
-        self.peer_copy = _PEER_COPY
+
+        # Phase 8 PP2 single-owner direct-pinned plan (stage-local layers only)
+        self._pp2_layers: list[int] = []
+        self._pp2_local_idx: dict[int, int] = {}
+        self._pp2_units: dict[int, list[list[int]]] = {}
+        self._pp2_unit_rows: dict[int, list[torch.Tensor]] = {}
+        self._pp2_regions: tuple[tuple[int, int], tuple[int, int]] | None = None
+        self._pp2_waves = 0
+        self._pp2_active = False
+
+        mode = _PEER_COPY if peer_copy is None else peer_copy
+        if mode not in PEER_COPY_MODES:
+            raise ValueError(f"peer_copy={mode!r}: expected one of {PEER_COPY_MODES}")
+        self.peer_copy = mode
         self.relayed_bytes = 0
-        self.relay_seconds = 0.0  # relay-thread wall time spent queueing peer layers
+        self.relay_seconds = 0.0
         self._relay: ThreadPoolExecutor | None = None
         self._copy_pool: ThreadPoolExecutor | None = None
         self._relay_stream = None
-        self._relay_free: list = []  # per relay region: recorded after the last H2D that read it
+        self._relay_free: list = []
         self._pending: list[tuple[int, Future] | None] = [None, None]
-        self._defer = False  # this step queues the next layer's staging after the layer's reduce
+        self._defer = False
         self._deferred: list[int] = []
         if _PREFETCH_ROWS > 0:
             self._plan_prefetch()
+        if 0 in self._active_parts and 1 in self._active_parts and any(src.direct for src in self.sources.values()):
+            self._plan_pp2()
         peer = any(not src.direct for src in self.sources.values())
         if peer and self.peer_copy in ("relay", "serial"):
             self._alloc_bounce()
@@ -194,36 +231,45 @@ class EpPrefill:
         self._relay = ThreadPoolExecutor(
             1, thread_name_prefix="glm-ep-relay", initializer=(lambda: torch.cuda.set_device(index)) if cuda else None
         )
-        if self.peer_copy == "relay" and _RELAY_THREADS > 1:
-            self._copy_pool = ThreadPoolExecutor(_RELAY_THREADS, thread_name_prefix="glm-ep-memmove")
+        if self.peer_copy == "relay" and self._relay_threads > 1:
+            self._copy_pool = ThreadPoolExecutor(self._relay_threads, thread_name_prefix="glm-ep-memmove")
         if cuda:
             self._relay_stream = torch.cuda.Stream(device=self.device)
             self._relay_free = [torch.cuda.Event() for _ in range(2)]
         logger.info(
-            "GLM two-GPU prefill peer copy: %s, %d memmove threads, %d MiB chunks",
+            "GLM dynamic prefill peer copy: %s, %d memmove threads, %d MiB chunks (parts=%s)",
             self.peer_copy,
-            _RELAY_THREADS if self.peer_copy == "relay" else 0,
-            _RELAY_CHUNK >> 20,
+            self._relay_threads if self.peer_copy == "relay" else 0,
+            self._relay_chunk >> 20,
+            self._active_parts,
         )
 
     def _alloc_bounce(self) -> None:
-        """Allocate two exact-size pinned relay regions for pageable peer banks.
-
-        Each backbone receives at most half of a layer's dynamic experts.  Two
-        regions keep layer N+1's host-to-device copy live while layer N computes,
-        without permanently registering hundreds of GiB of peer mappings.
-        """
         from freetoken.kernel.pinned import alloc_pinned_tensor
 
-        max_share = max(max(self._part0_fracs), max(1.0 - f for f in self._part0_fracs)) if self._part0_fracs else 0.5
-        half = max((self.num_experts + 1) // 2, int(math.ceil(self.num_experts * max_share)) + 1)
-        peer = [src for src in self.sources.values() if not src.direct]
-        gate_region = max(
-            half * src.gate_up[0].numel() + src.gate_up_tail for src in peer
-        )
-        down_region = max(
-            half * src.down[0].numel() + src.down_tail for src in peer
-        )
+        peer_layers = [l for l, src in self.sources.items() if not src.direct]
+        if self._regions is not None and (self._units_2way or self._units_3way):
+            gate_region = 0
+            down_region = 0
+            for l in peer_layers:
+                src = self.sources[l]
+                max_w = 0
+                for p in self._active_parts:
+                    if self._units_2way:
+                        max_w = max(max_w, *(len(w) for w in self._units_2way[l][p]))
+                    if self._units_3way is not None:
+                        max_w = max(max_w, *(len(w) for w in self._units_3way[l][p]))
+                gate_region = max(gate_region, max_w * src.gate_up[0].numel() + src.gate_up_tail)
+                down_region = max(down_region, max_w * src.down[0].numel() + src.down_tail)
+        else:
+            if self._shares_3way is not None and 2 in self._active_parts and 0 not in self._active_parts and 1 not in self._active_parts:
+                max_share = max(s[2] for s in self._shares_3way)
+                cap_n = max(1, int(math.ceil(self.num_experts * max_share)) + 1)
+            else:
+                max_share = max(max(self._part0_fracs), max(1.0 - f for f in self._part0_fracs)) if self._part0_fracs else 0.5
+                cap_n = max((self.num_experts + 1) // 2, int(math.ceil(self.num_experts * max_share)) + 1)
+            gate_region = max(cap_n * self.sources[l].gate_up[0].numel() + self.sources[l].gate_up_tail for l in peer_layers)
+            down_region = max(cap_n * self.sources[l].down[0].numel() + self.sources[l].down_tail for l in peer_layers)
         alloc = (
             alloc_pinned_tensor
             if self.device.type == "cuda"
@@ -235,37 +281,61 @@ class EpPrefill:
         )
         self._bounce_region = (gate_region, down_region)
         logger.info(
-            "GLM two-GPU prefill peer relay: two pinned regions of %.2f+%.2f GiB",
+            "GLM dynamic prefill peer relay: two pinned regions of %.2f+%.2f GiB (parts=%s)",
             gate_region / 2**30,
             down_region / 2**30,
+            self._active_parts,
         )
 
     def _row_map(self, ids: list[int]) -> torch.Tensor:
         row_of = torch.full((self.num_experts,), -1, dtype=torch.int32)
-        row_of[torch.tensor(ids, dtype=torch.long)] = torch.arange(len(ids), dtype=torch.int32)
+        if ids:
+            row_of[torch.tensor(ids, dtype=torch.long)] = torch.arange(len(ids), dtype=torch.int32)
         return row_of.to(self.device)
+
+    def _ensure_stream(self) -> None:
+        if self.device.type == "cuda" and self._stream is None:
+            self._stream = torch.cuda.Stream(device=self.device)
+            self._ready = [torch.cuda.Event() for _ in range(2)]
+            self._free = [torch.cuda.Event() for _ in range(2)]
 
     def _plan_prefetch(self) -> None:
         owner = self.owner.cpu()
         every = torch.ones(self.num_experts, dtype=torch.bool)
-        waves = _PREFETCH_WAVES
+        waves = self._waves_cfg
         for layer in range(owner.shape[0]):
             frac = self._part0_fracs[layer]
-            halves = tuple(
-                split_dynamic(every, owner[layer], part, part0_frac=frac).tolist()
-                for part in (0, 1)
+            halves_2 = (
+                split_dynamic(every, owner[layer], 0, part0_frac=frac).tolist(),
+                split_dynamic(every, owner[layer], 1, part0_frac=frac).tolist(),
+                [],
             )
-            units =tuple(split_waves(ids, waves) for ids in halves)
-            self._units.append(units)
-            self._unit_rows.append(tuple([self._row_map(w) for w in part] for part in units))
-        need = [
-            (
-                max(len(w) for part in self._units[layer] for w in part) * src.gate_up[0].numel() + src.gate_up_tail,
-                max(len(w) for part in self._units[layer] for w in part) * src.down[0].numel() + src.down_tail,
-            )
-            for layer, src in self.sources.items()
-        ]
-        # sub-waves only pay off when the next one stages during the current one's GEMMs: the ring needs two regions
+            units_2 = tuple(split_waves(ids, waves) for ids in halves_2)
+            rows_2 = tuple([self._row_map(w) for w in part] if p in self._active_parts else [] for p, part in enumerate(units_2))
+            self._units_2way.append(units_2)
+            self._unit_rows_2way.append(rows_2)
+        if self._shares_3way is not None:
+            self._units_3way = []
+            self._unit_rows_3way = []
+            for layer in range(owner.shape[0]):
+                halves_3 = tuple(split_dynamic_3way(every, owner[layer], p, self._shares_3way[layer]).tolist() for p in (0, 1, 2))
+                units_3 = tuple(split_waves(ids, waves) for ids in halves_3)
+                rows_3 = tuple([self._row_map(w) for w in part] if p in self._active_parts else [] for p, part in enumerate(units_3))
+                self._units_3way.append(units_3)
+                self._unit_rows_3way.append(rows_3)
+        self._units = self._units_2way
+        self._unit_rows = self._unit_rows_2way
+        need = []
+        for layer, src in self.sources.items():
+            max_w = 0
+            for p in self._active_parts:
+                max_w = max(max_w, *(len(w) for w in self._units_2way[layer][p]))
+                if self._units_3way is not None:
+                    max_w = max(max_w, *(len(w) for w in self._units_3way[layer][p]))
+            need.append((
+                max_w * src.gate_up[0].numel() + src.gate_up_tail,
+                max_w * src.down[0].numel() + src.down_tail,
+            ))
         for depth in (2,) if waves > 1 else (2, 1):
             gate_region = self.stage_gate_up.numel() // depth // _REGION_ALIGN * _REGION_ALIGN
             down_region = self.stage_down.numel() // depth // _REGION_ALIGN * _REGION_ALIGN
@@ -279,10 +349,51 @@ class EpPrefill:
             tuple(r * gate_region for r in range(depth)),
             tuple(r * down_region for r in range(depth)),
         )
-        if self.device.type == "cuda":
-            self._stream = torch.cuda.Stream(device=self.device)
-            self._ready = [torch.cuda.Event() for _ in range(2)]
-            self._free = [torch.cuda.Event() for _ in range(2)]
+        self._ensure_stream()
+
+    def _plan_pp2(self) -> None:
+        local_layers = sorted(l for l, src in self.sources.items() if src.direct)
+        if not local_layers:
+            return
+        owner = self._pp2_owner.cpu()
+        orig_owner = self.owner.cpu()
+        gate_region = self.stage_gate_up.numel() // 2 // _REGION_ALIGN * _REGION_ALIGN
+        down_region = self.stage_down.numel() // 2 // _REGION_ALIGN * _REGION_ALIGN
+        if gate_region <= 0 or down_region <= 0:
+            return
+
+        dyn_by_layer = {l: (owner[l] < 0).nonzero().flatten().tolist() for l in local_layers}
+        stolen_count = sum(int(((orig_owner[l] >= 0) & (owner[l] < 0)).sum().item()) for l in local_layers)
+        for waves in range(_PP2_WAVES, 9):
+            fits = True
+            units_map: dict[int, list[list[int]]] = {}
+            for l in local_layers:
+                src = self.sources[l]
+                ws = split_waves(dyn_by_layer[l], waves)
+                max_w = max((len(w) for w in ws), default=0)
+                need_gu = max_w * src.gate_up[0].numel() + src.gate_up_tail
+                need_dn = max_w * src.down[0].numel() + src.down_tail
+                if need_gu > gate_region or need_dn > down_region:
+                    fits = False
+                    break
+                units_map[l] = ws
+            if fits:
+                self._pp2_layers = local_layers
+                self._pp2_local_idx = {l: i for i, l in enumerate(local_layers)}
+                self._pp2_units = units_map
+                self._pp2_unit_rows = {l: [self._row_map(w) for w in units_map[l]] for l in local_layers}
+                self._pp2_regions = ((0, gate_region), (0, down_region))
+                self._pp2_waves = waves
+                self._ensure_stream()
+                logger.info(
+                    "GLM PP2 single-owner plan: device=%s layers=%d..%d (%d layers) waves=%d stolen=%d max_dyn=%d",
+                    self.device, local_layers[0], local_layers[-1], len(local_layers),
+                    waves, stolen_count, max((len(v) for v in dyn_by_layer.values()), default=0),
+                )
+                return
+
+    def pp2_ready(self) -> bool:
+        return self._pp2_regions is not None and bool(self._pp2_layers)
 
     def prefetch_ready(self) -> bool:
         return self._regions is not None
@@ -304,20 +415,27 @@ class EpPrefill:
             (self.stage_down.numel() - src.down_tail) // dn,
         )
 
-    def share(self, layer: int, ids: torch.Tensor, part: int) -> list[int]:
+    def share(self, layer: int, ids: torch.Tensor, part: int, use_3way: bool = False) -> list[int]:
         routed = torch.zeros(self.num_experts, dtype=torch.bool, device=ids.device)
         routed[ids.reshape(-1).long()] = True
-        return split_dynamic(routed, self.owner[layer], part, part0_frac=self._part0_fracs[layer]).tolist()  # prefill only: one host read per layer
+        if use_3way and self._shares_3way is not None:
+            return split_dynamic_3way(routed, self.owner[layer], part, self._shares_3way[layer]).tolist()
+        return split_dynamic(routed, self.owner[layer], part, part0_frac=self._part0_fracs[layer]).tolist()
 
     def _stage(
-        self, layer: int, experts: list[int], region: int | None = None
+        self,
+        layer: int,
+        experts: list[int],
+        region: int | None = None,
+        regions: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         src = self.sources[layer]
         gu_row, dn_row = src.gate_up[0].numel(), src.down[0].numel()
+        reg = self._regions if regions is None else regions
         gate_start, down_start = (
             (0, 0)
             if region is None
-            else (self._regions[0][region], self._regions[1][region])
+            else (reg[0][region], reg[1][region])
         )
         n = len(experts)
         if not src.direct and self.peer_copy != "serial":
@@ -333,7 +451,6 @@ class EpPrefill:
                     down_start + r * dn_row : down_start + (r + count) * dn_row
                 ].copy_(src.down[a:b].reshape(-1), non_blocking=True)
                 r += count
-            # MMQ tiles read past the last row: those bytes must be zeros, not a previous layer's rows
             self.stage_gate_up[
                 gate_start + n * gu_row : gate_start + n * gu_row + src.gate_up_tail
             ].zero_()
@@ -364,9 +481,6 @@ class EpPrefill:
             bounce_down[
                 bounce_down_start + n * dn_row : bounce_down_start + down_bytes
             ].zero_()
-            # The non-prefetch path reuses region zero immediately, so make its
-            # relay copies synchronous.  Prefetch has one relay per alternating
-            # GPU staging region and may safely overlap the H2D copy.
             async_copy = region is not None
             self.stage_gate_up[
                 gate_start : gate_start + gate_bytes
@@ -390,7 +504,6 @@ class EpPrefill:
         return gu, dn
 
     def _account(self, layer: int, n: int, gate_start: int, down_start: int) -> None:
-        """Forward thread only: the staging bytes ``cleanup`` must zero and the step's movement counters."""
         src = self.sources[layer]
         gu_row, dn_row = src.gate_up[0].numel(), src.down[0].numel()
         self.dirty[0] = max(
@@ -407,20 +520,17 @@ class EpPrefill:
             for offset, addr, nbytes in group:
                 ctypes.memmove(base + offset, addr, nbytes)
         else:
-            # ctypes.memmove drops the GIL, so the pieces copy in parallel
             list(self._copy_pool.map(lambda p: ctypes.memmove(base + p[0], p[1], p[2]), group))
 
     def _copy_peer(
         self, layer: int, experts: list[int], gate_start: int, down_start: int, relay_region: int
     ) -> None:
-        """Queue a pageable peer layer's experts into the staging buffers on the current stream (relay or pageable)."""
         src = self.sources[layer]
         relay = self.peer_copy == "relay"
         cuda = self.device.type == "cuda"
         if relay and cuda:
-            # a stream wait cannot order CPU writes: the H2D that last read this relay region must be complete
             self._relay_free[relay_region].synchronize()
-        grain = max(1 << 16, _RELAY_CHUNK // max(1, _RELAY_THREADS))
+        grain = max(1 << 16, self._relay_chunk // max(1, self._relay_threads))
         moved = 0
         for plane, (dst, dst_start, bank, tail) in enumerate(
             (
@@ -444,13 +554,12 @@ class EpPrefill:
                 assert self._bounce is not None
                 bounce = self._bounce[plane]
                 base = relay_region * self._bounce_region[plane]
-                for group in relay_chunks(segments, grain, _RELAY_CHUNK):
+                for group in relay_chunks(segments, grain, self._relay_chunk):
                     self._memmove(bounce.data_ptr() + base, group)
                     lo, hi = group[0][0], group[-1][0] + group[-1][2]
                     dst[dst_start + lo : dst_start + hi].copy_(
                         bounce[base + lo : base + hi], non_blocking=True
                     )
-            # MMQ tiles read past the last row: those bytes must be zeros, not a previous layer's rows
             dst[dst_start + r * row : dst_start + r * row + tail].zero_()
             moved += r * row
         if relay and cuda:
@@ -459,7 +568,6 @@ class EpPrefill:
 
     @torch.inference_mode()
     def _relay_job(self, unit: int, experts: list[int], region: int, gate=None) -> None:
-        """Relay thread: queue one prefetched peer sub-wave and record its ready event."""
         started = time.perf_counter()
         stream = self._relay_stream
         with torch.cuda.stream(stream) if stream is not None else nullcontext():
@@ -467,7 +575,6 @@ class EpPrefill:
                 stream.wait_event(gate)
             if stream is not None and unit >= self._depth:
                 stream.wait_event(self._free[region])
-            # the two relay regions alternate by unit even with one staging region, so the memmove runs a unit ahead
             self._copy_peer(
                 unit // self._waves, experts, self._regions[0][region], self._regions[1][region], unit % 2
             )
@@ -475,11 +582,13 @@ class EpPrefill:
                 self._ready[region].record(stream)
         self.relay_seconds += time.perf_counter() - started
 
-    def begin(self, rows: int, parts: list[int]) -> None:
-        """Start a two-backbone prefill step and queue its first two layers."""
+    def begin(self, rows: int, parts: list[int], use_3way: bool = False) -> None:
         self.prefetching = self.prefetch_rows(rows)
         if not self.prefetching:
             return
+        self._use_3way = bool(use_3way and self._units_3way is not None)
+        self._units = self._units_3way if self._use_3way else self._units_2way
+        self._unit_rows = self._unit_rows_3way if self._use_3way else self._unit_rows_2way
         self._parts = list(parts)
         self._defer, self._deferred = _DEFER_ROWS > 0 and rows >= _DEFER_ROWS, []
         if self._stream is not None:
@@ -490,13 +599,11 @@ class EpPrefill:
             self._prefetch(unit)
 
     def release_prefetch(self) -> None:
-        """After a layer's helper reduce (deferring steps): queue the next layer's staging behind it on the GPU."""
         if not self._deferred:
             return
         units, self._deferred = self._deferred, []
         gate = None
         if self._stream is not None:
-            # a fresh event per release: a relay job that ran late must not wait for a later layer's reduce
             gate = torch.cuda.Event()
             gate.record(torch.cuda.current_stream(self.device))
         for unit in units:
@@ -522,9 +629,6 @@ class EpPrefill:
                 if self.sources[layer].direct:
                     self._stream.wait_event(self._free[region])
                 else:
-                    # A stream wait protects the GPU destination but not CPU
-                    # writes into the reused relay.  Wait for the previous
-                    # consumer of this region before refilling pageable bytes.
                     self._free[region].synchronize()
             self._stage(layer, experts, region=region)
             if self._stream is not None:
@@ -546,7 +650,6 @@ class EpPrefill:
         src = self.sources[layer]
         ids_l = ids.long()
         if owned_routes_active(x):
-            # the other half's and the static routes cost nothing here, so a second wave repeats no work
             self.gemm_routes += _mmq_moe_owned(
                 gate_up, src.gate_up_type, down, src.down_type, x, row_of[ids_l], weights, out
             )
@@ -570,10 +673,19 @@ class EpPrefill:
                 w,
             )
 
-    def forward(self, layer: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, part: int) -> torch.Tensor:
-        """fp32 [T, H]: this part's share of one MoE layer's dynamic routes (other routes add nothing)."""
+    def forward(
+        self,
+        layer: int,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        part: int,
+        out: torch.Tensor | None = None,
+        use_3way: bool | None = None,
+    ) -> torch.Tensor:
         src = self.sources[layer]
-        out = torch.zeros(x.shape[0], src.down.shape[1], dtype=torch.float32, device=x.device)
+        if out is None:
+            out = torch.zeros(x.shape[0], src.down.shape[1], dtype=torch.float32, device=x.device)
         if self.prefetching:
             if part != self._parts[layer]:
                 raise RuntimeError(
@@ -588,7 +700,7 @@ class EpPrefill:
                     if pending is None or pending[0] != unit:
                         raise RuntimeError(f"MoE layer {layer} sub-wave {wave}: its peer relay was never queued")
                     self._pending[region] = None
-                    pending[1].result()  # its ready event is recorded only once the job is done
+                    pending[1].result()
                 if self._stream is not None:
                     torch.cuda.current_stream(self.device).wait_event(self._ready[region])
                 count = len(experts)
@@ -612,7 +724,8 @@ class EpPrefill:
                     else:
                         self._prefetch(unit + self._depth)
             return out
-        mine = self.share(layer, ids, part)
+        flag_3way = self._use_3way if use_3way is None else use_3way
+        mine = self.share(layer, ids, part, use_3way=flag_3way)
         cap = self.capacity(layer)
         if cap <= 0:
             raise RuntimeError(f"MoE layer {layer}: the staging buffers hold no expert of this layer")
@@ -624,23 +737,103 @@ class EpPrefill:
             self._gemms(layer, x, ids, weights, gu, dn, row_of, out)
         return out
 
-    def cleanup(self) -> None:
-        """Zero every staging byte a step wrote (CLAMP decode reads slot 0 at weight 0) and report what was moved."""
+    # ----- Phase 8 PP2 single-owner direct-pinned microbatch helpers ------------------
+    def _prefetch_pp2(self, unit: int) -> None:
+        local_i, wave = divmod(unit, self._pp2_waves)
+        layer = self._pp2_layers[local_i]
+        region = unit % 2
+        experts = self._pp2_units[layer][wave]
+        context = torch.cuda.stream(self._stream) if self._stream is not None else nullcontext()
+        with context:
+            if self._stream is not None and unit >= 2:
+                self._stream.wait_event(self._free[region])
+            self._stage(layer, experts, region=region, regions=self._pp2_regions)
+            if self._stream is not None:
+                self._ready[region].record(self._stream)
+
+    def begin_pp2(self) -> None:
+        if not self.pp2_ready():
+            raise RuntimeError(f"PP2 single-owner plan unavailable on device={self.device}")
+        self._pp2_active = True
+        if self._stream is not None:
+            self._stream.wait_stream(torch.cuda.current_stream(self.device))
+        total_units = len(self._pp2_layers) * self._pp2_waves
+        for unit in range(min(2, total_units)):
+            self._prefetch_pp2(unit)
+
+    def forward_pp2(
+        self,
+        layer: int,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self._pp2_active:
+            raise RuntimeError("forward_pp2 called without begin_pp2()")
+        src = self.sources[layer]
+        if out is None:
+            out = torch.zeros(x.shape[0], src.down.shape[1], dtype=torch.float32, device=x.device)
+        local_i = self._pp2_local_idx[layer]
+        total_units = len(self._pp2_layers) * self._pp2_waves
+        assert self._pp2_regions is not None
+        for wave, (experts, row_of) in enumerate(zip(self._pp2_units[layer], self._pp2_unit_rows[layer])):
+            unit = local_i * self._pp2_waves + wave
+            region = unit % 2
+            if self._stream is not None:
+                torch.cuda.current_stream(self.device).wait_event(self._ready[region])
+            count = len(experts)
+            gate_start, down_start = self._pp2_regions[0][region], self._pp2_regions[1][region]
+            if count:
+                gate_up = self.stage_gate_up[
+                    gate_start : gate_start + count * src.gate_up[0].numel()
+                ].view(count, *src.gate_up.shape[1:])
+                down = self.stage_down[
+                    down_start : down_start + count * src.down[0].numel()
+                ].view(count, *src.down.shape[1:])
+                self._gemms(layer, x, ids, weights, gate_up, down, row_of, out)
+            if self._stream is not None:
+                self._free[region].record(torch.cuda.current_stream(self.device))
+            if unit + 2 < total_units:
+                self._prefetch_pp2(unit + 2)
+        return out
+
+    def cleanup_pp2_mb(self) -> None:
+        if self._stream is not None:
+            torch.cuda.current_stream(self.device).wait_stream(self._stream)
+        self._pp2_active = False
+        if self.device.type == "cuda" and torch.cuda.mem_get_info(self.device)[0] < (950 << 20):
+            torch.cuda.empty_cache()
+
+    def cleanup(self, zero_staging: bool = True) -> None:
         for i, pending in enumerate(self._pending):
             if pending is not None:
                 self._pending[i] = None
-                pending[1].exception()  # waits; an error already surfaced in forward
+                pending[1].exception()
         if self._stream is not None:
             torch.cuda.current_stream(self.device).wait_stream(self._stream)
         if self._relay_stream is not None:
             torch.cuda.current_stream(self.device).wait_stream(self._relay_stream)
         self.prefetching = False
+        self._pp2_active = False
+        self._use_3way = False
         self._deferred = []
-        if self.dirty[0]:
-            self.stage_gate_up[: self.dirty[0]].zero_()
-        if self.dirty[1]:
-            self.stage_down[: self.dirty[1]].zero_()
+        if zero_staging:
+            if self.dirty[0]:
+                self.stage_gate_up[: self.dirty[0]].zero_()
+            if self.dirty[1]:
+                self.stage_down[: self.dirty[1]].zero_()
         self.dirty = [0, 0]
 
 
-__all__ = ["EpPrefill", "LayerSource", "PEER_COPY_MODES", "relay_chunks", "runs", "split_dynamic", "split_waves"]
+__all__ = [
+    "EpPrefill",
+    "LayerSource",
+    "PEER_COPY_MODES",
+    "parse_rank_shares",
+    "relay_chunks",
+    "runs",
+    "split_dynamic",
+    "split_dynamic_3way",
+    "split_waves",
+]

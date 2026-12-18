@@ -169,14 +169,19 @@ class GlmMoeDsaSparseBlock(BaseOP):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        shared: torch.Tensor,
+        shared: torch.Tensor | None,
+        *,
+        shared_add_fn=None,
     ) -> torch.Tensor:
         """Long-prefill entry after blockwise routing/shared-expert computation."""
         if self._expert_parallel is None:
             routed = self.experts.routed_forward(
                 hidden_states, topk_weights, topk_ids
             )
-            routed.add_(shared)
+            if shared_add_fn is not None:
+                shared_add_fn(routed)
+            elif shared is not None:
+                routed.add_(shared)
         else:
             routed, _, _ = self._expert_parallel.authority_forward(
                 self.global_moe_layer,
@@ -185,6 +190,7 @@ class GlmMoeDsaSparseBlock(BaseOP):
                 topk_ids,
                 self.experts.routed_forward,
                 shared,
+                shared_add_fn=shared_add_fn,
             )
         return routed
 

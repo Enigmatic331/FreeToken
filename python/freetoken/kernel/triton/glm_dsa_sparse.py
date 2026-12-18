@@ -51,6 +51,11 @@ FP8_GROUP = 128
 # operands are 2-4x smaller in shared memory than the per-element path's, whose 32-row tile does not fit.
 FP8_PREFILL_BLOCK_T = 32
 FP8_PREFILL_STAGES = 2
+FP8_PREFILL_BLOCK_H = int(os.environ.get("FREETOKEN_GLM_DSA_SPARSE_FP8_BLOCK_H", "32"))
+if FP8_PREFILL_BLOCK_H not in (16, 32, 64):
+    raise ValueError(
+        f"FREETOKEN_GLM_DSA_SPARSE_FP8_BLOCK_H={FP8_PREFILL_BLOCK_H}: expected 16, 32, or 64"
+    )
 MAX_SPLITS = 32
 MIN_TILES_PER_SPLIT = 4
 
@@ -641,13 +646,14 @@ def glm_dsa_sparse_attn(
         )
         return o
 
-    grid = (m, b, triton.cdiv(h, BLOCK_H))
     if kv_fp8 and x2 and d_v != 4 * FP8_GROUP:
         raise ValueError(f"bf16-operand FP8 attention needs four {FP8_GROUP}-channel groups, got d_v={d_v}")
     if kv_fp8 and m > 1 and d_v == 4 * FP8_GROUP:
         # prefill over the packed FP8 latent: factored scales (TF32, or bf16 under A1-X2); decode keeps the
         # per-element path below and above
-        _glm_dsa_sparse_fp8_factored_kernel[grid](
+        fp8_bh = FP8_PREFILL_BLOCK_H if (x2 and h >= FP8_PREFILL_BLOCK_H) else BLOCK_H
+        fp8_grid = (m, b, triton.cdiv(h, fp8_bh))
+        _glm_dsa_sparse_fp8_factored_kernel[fp8_grid](
             q, pool_2d, o, idx, cnt,
             float(softmax_scale),
             h, topk,
@@ -657,12 +663,13 @@ def glm_dsa_sparse_attn(
             idx.stride(0), 0 if broadcast_m else idx.stride(1), idx.stride(2),
             stride_nb, stride_nm,
             D_V=d_v, D_R=d_r,
-            BLOCK_H=BLOCK_H, BLOCK_T=FP8_PREFILL_BLOCK_T,
+            BLOCK_H=fp8_bh, BLOCK_T=FP8_PREFILL_BLOCK_T,
             HAS_COUNTS=has_counts, HAS_ROPE=d_r > 0,
             NATIVE_E4M3=e4m3_native(), MMA_BF16=x2,
             num_warps=4, num_stages=FP8_PREFILL_STAGES,
         )
         return o
+    grid = (m, b, triton.cdiv(h, BLOCK_H))
     _glm_dsa_sparse_kernel[grid](
         q, pool_2d, o, idx, cnt,
         float(softmax_scale),
